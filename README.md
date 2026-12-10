@@ -4,9 +4,14 @@
 
 **API 토큰 없이, integration 없이. 지금 로그인한 Notion 세션 그대로 AI에게 워크스페이스를 연결하는 MCP 서버**
 
+[![CI](https://github.com/dmae97/notionfreemcp/actions/workflows/ci.yml/badge.svg)](https://github.com/dmae97/notionfreemcp/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![MCP](https://img.shields.io/badge/MCP-stdio-000000)](https://modelcontextprotocol.io/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
+<img src="docs/demo.gif" alt="notionfreemcp 데모: MCP 도구 호출(왼쪽)과 실시간으로 바뀌는 Notion 화면(오른쪽)" width="100%">
+
+<sub>실제 녹화. 왼쪽은 MCP 클라이언트의 도구 호출과 응답, 오른쪽은 같은 시점의 Notion 화면이다. 페이지 읽기 → Markdown으로 페이지 생성 → 본문 추가 → 태그 → 댓글·답글 → 태그로 DB 조회.</sub>
 
 [설치](#설치) · [MCP 클라이언트 연결](#mcp-클라이언트-연결) · [사용 예](#사용-예) · [도구 목록](#도구-목록) · [문제 해결](#문제-해결)
 
@@ -343,8 +348,11 @@ notion_list_comments(page_id=PAGE_ID)
 ```bash
 git clone https://github.com/dmae97/notionfreemcp && cd notionfreemcp
 uv venv && uv pip install -e '.[dev]'
+.venv/bin/ruff check . && .venv/bin/ruff format --check .
 .venv/bin/python -m pytest -q      # 가짜 /api/v3로 도는 단위 테스트, 브라우저 불필요
 ```
+
+push와 PR마다 GitHub Actions가 Python 3.10, 3.13에서 같은 세 명령을 돌린다([`ci.yml`](.github/workflows/ci.yml)).
 
 구조:
 
@@ -353,6 +361,7 @@ notionfreemcp/
 ├─ cdp.py      CDP로 notion.so 탭에 붙어 /api/v3 fetch 실행, 재연결, 재시도
 ├─ md.py       Notion 내부 블록 <-> Markdown, 속성 값 변환 (순수 함수)
 └─ server.py   레코드 읽기(get)·트랜잭션 쓰기(save) 위에 MCP 도구 12개
+docs/demo.gif  README 데모. 실제 MCP stdio 호출과 CDP 스크린샷으로 녹화
 ```
 
 ## 라이선스
