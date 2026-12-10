@@ -12,7 +12,7 @@ dependencies = ["mcp>=2.3,<3", "websockets>=13"]
 Repository = "https://github.com/dmae97/notionfreemcp"
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "ruff>=0.6"]
 
 [project.scripts]
 notionfreemcp = "notionfreemcp.server:main"
@@ -20,3 +20,6 @@ notionfreemcp = "notionfreemcp.server:main"
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.ruff]
+line-length = 120

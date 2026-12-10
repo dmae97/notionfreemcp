@@ -245,7 +245,7 @@ AI에게 평소 말투로 시키면 된다. 아래는 실제로 호출되는 도
 
 ```python
 notion_create_page(
-    parent_id="https://www.notion.so/Project-3a1f...",   # URL 그대로 넣어도 된다
+    parent_id="https://www.notion.so/Project-3a1f...",  # URL 그대로 넣어도 된다
     title="주간 회고",
     markdown="""## 잘한 것
 - 배포 자동화
@@ -267,8 +267,8 @@ DB 스키마에 없는 태그 이름은 자동으로 옵션에 추가된다.
 **댓글과 답글**
 
 ```python
-notion_comment(page_id=PAGE_ID, text="이 부분 수치 확인 부탁")   # 새 스레드 → discussion_id 반환
-notion_comment(discussion_id=DISC_ID, text="확인했습니다")         # 답글
+notion_comment(page_id=PAGE_ID, text="이 부분 수치 확인 부탁")  # 새 스레드 → discussion_id 반환
+notion_comment(discussion_id=DISC_ID, text="확인했습니다")  # 답글
 notion_list_comments(page_id=PAGE_ID)
 ```
 

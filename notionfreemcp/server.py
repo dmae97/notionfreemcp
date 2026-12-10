@@ -29,6 +29,7 @@ from .md import (
 class Transport(Protocol):
     def api(self, endpoint: str, body: dict[str, Any]) -> dict[str, Any]: ...
 
+
 mcp = MCPServer(
     "notionfreemcp",
     instructions=(
@@ -81,8 +82,10 @@ class Notion:
     def get(self, table: str, ids: list[str], space_id: str | None = None) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
         for i in range(0, len(ids), 100):
-            reqs = [{"pointer": {"table": table, "id": x, **({"spaceId": space_id} if space_id else {})}, "version": -1}
-                    for x in ids[i : i + 100]]
+            reqs = [
+                {"pointer": {"table": table, "id": x, **({"spaceId": space_id} if space_id else {})}, "version": -1}
+                for x in ids[i : i + 100]
+            ]
             rm = self.api("syncRecordValuesMain", {"requests": reqs}).get("recordMap", {})
             for x in ids[i : i + 100]:
                 rec = unwrap(rm.get(table, {}).get(x))
@@ -208,27 +211,47 @@ def notion_search(
     """
     sids = [normalize_id(workspace_id)] if workspace_id else [s["id"] for s in json.loads(notion_workspaces())]
     filters = {
-        "isDeletedOnly": False, "excludeTemplates": False, "navigableBlockContentOnly": False,
-        "requireEditPermissions": False, "includePublicPagesWithoutExplicitAccess": False,
-        "ancestors": [], "createdBy": [], "editedBy": [], "lastEditedTime": {}, "createdTime": {}, "inTeams": [],
+        "isDeletedOnly": False,
+        "excludeTemplates": False,
+        "navigableBlockContentOnly": False,
+        "requireEditPermissions": False,
+        "includePublicPagesWithoutExplicitAccess": False,
+        "ancestors": [],
+        "createdBy": [],
+        "editedBy": [],
+        "lastEditedTime": {},
+        "createdTime": {},
+        "inTeams": [],
     }
     order = {"field": "relevance"} if sort == "relevance" and query else {"field": "lastEdited", "direction": "desc"}
     hits = []
     for sid in sids:
-        r = n().api("search", {"type": "BlocksInSpace", "query": query, "spaceId": sid, "limit": max(1, min(limit, 100)),
-                               "filters": filters, "sort": order, "source": "quick_find"})
+        r = n().api(
+            "search",
+            {
+                "type": "BlocksInSpace",
+                "query": query,
+                "spaceId": sid,
+                "limit": max(1, min(limit, 100)),
+                "filters": filters,
+                "sort": order,
+                "source": "quick_find",
+            },
+        )
         blocks = r.get("recordMap", {}).get("block", {})
         for x in r.get("results", []):
             b = unwrap(blocks.get(x["id"])) or {}
             hl = x.get("highlight") or {}
-            hits.append({
-                "id": x["id"],
-                "workspace_id": sid,
-                "type": b.get("type"),
-                "title": title_of(b) or re.sub(r"</?gzkNfoUU>", "", hl.get("title", "")),
-                "snippet": re.sub(r"</?gzkNfoUU>", "**", hl.get("text", ""))[:300] or None,
-                "in_page": x.get("pathText") or None,
-            })
+            hits.append(
+                {
+                    "id": x["id"],
+                    "workspace_id": sid,
+                    "type": b.get("type"),
+                    "title": title_of(b) or re.sub(r"</?gzkNfoUU>", "", hl.get("title", "")),
+                    "snippet": re.sub(r"</?gzkNfoUU>", "**", hl.get("text", ""))[:300] or None,
+                    "in_page": x.get("pathText") or None,
+                }
+            )
     return out(hits[:limit]) if hits else f"No results for {query!r}."
 
 
@@ -241,8 +264,12 @@ def notion_read_page(page_id: str, depth: int = 3, max_blocks: int = 500) -> str
     pid = normalize_id(page_id)
     page = n().one("block", pid)
     col = collection_of(page)
-    head = [f"# {title_of(page) or '(untitled)'}", f"id: {pid}", f"type: {page.get('type')}",
-            f"workspace_id: {page.get('space_id')}"]
+    head = [
+        f"# {title_of(page) or '(untitled)'}",
+        f"id: {pid}",
+        f"type: {page.get('type')}",
+        f"workspace_id: {page.get('space_id')}",
+    ]
     if col:
         head.append(f"database: {title_of(col)} (collection_id: {col['id']})")
         head.append("properties: " + out(row_properties(page, col)))
@@ -264,12 +291,21 @@ def notion_get_database(database_id: str) -> str:
         if p.get("options"):
             info["options"] = [o["value"] for o in p["options"]]
         schema[p["name"]] = info
-    return out({"database_id": blk["id"], "collection_id": col["id"], "title": title_of(col),
-                "views": blk.get("view_ids", []), "properties": schema})
+    return out(
+        {
+            "database_id": blk["id"],
+            "collection_id": col["id"],
+            "title": title_of(col),
+            "views": blk.get("view_ids", []),
+            "properties": schema,
+        }
+    )
 
 
 @mcp.tool(annotations=READ)
-def notion_query_database(database_id: str, search: str = "", where: dict[str, Any] | None = None, limit: int = 100) -> str:
+def notion_query_database(
+    database_id: str, search: str = "", where: dict[str, Any] | None = None, limit: int = 100
+) -> str:
     """List database rows with flattened properties.
 
     `search` matches row text; `where` filters client-side by property name, e.g.
@@ -280,9 +316,15 @@ def notion_query_database(database_id: str, search: str = "", where: dict[str, A
     views = blk.get("view_ids") or []
     if not views:
         raise ToolError("Database has no views to query.")
-    body = {"collectionView": {"id": views[0], "spaceId": sid}, "collectionViewBlock": {"id": blk["id"], "spaceId": sid},
-            "clientType": "notion_app", "supportsResultPagination": False, "userTimeZone": "UTC",
-            "isFullScreen": True, "isMobile": False}
+    body = {
+        "collectionView": {"id": views[0], "spaceId": sid},
+        "collectionViewBlock": {"id": blk["id"], "spaceId": sid},
+        "clientType": "notion_app",
+        "supportsResultPagination": False,
+        "userTimeZone": "UTC",
+        "isFullScreen": True,
+        "isMobile": False,
+    }
     if search:
         body["searchQuery"] = search
     r = n().api("queryCollection?src=initial_load", body)
@@ -313,13 +355,23 @@ def notion_query_database(database_id: str, search: str = "", where: dict[str, A
 # ---------- write ----------
 
 
-def _block_ops(sid: str, parent: str, parent_table: str, specs: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
+def _block_ops(
+    sid: str, parent: str, parent_table: str, specs: list[tuple[str, dict[str, Any]]]
+) -> list[dict[str, Any]]:
     ops = []
     meta = n().meta()
     for kind, props in specs:
         bid = str(uuid.uuid4())
-        rec = {"type": kind, "id": bid, "version": 1, "alive": True, "parent_id": parent,
-               "parent_table": parent_table, "space_id": sid, **meta}
+        rec = {
+            "type": kind,
+            "id": bid,
+            "version": 1,
+            "alive": True,
+            "parent_id": parent,
+            "parent_table": parent_table,
+            "space_id": sid,
+            **meta,
+        }
         if props:
             rec["properties"] = props
         ops += [op(sid, "block", bid, [], "set", rec), op(sid, "block", parent, ["content"], "listAfter", {"id": bid})]
@@ -341,18 +393,40 @@ def notion_create_page(
     pid = normalize_id(parent_id)
     parent = n().get("block", [pid]).get(pid)
     new = str(uuid.uuid4())
-    if parent is None or parent.get("collection_id") or parent.get("type") in ("collection_view", "collection_view_page"):
+    if (
+        parent is None
+        or parent.get("collection_id")
+        or parent.get("type") in ("collection_view", "collection_view_page")
+    ):
         _, col = database_ids(pid)
         sid = col["space_id"]
-        rec = {"type": "page", "id": new, "version": 1, "alive": True, "parent_id": col["id"],
-               "parent_table": "collection", "space_id": sid, **n().meta(), "properties": {"title": [[title]]}}
+        rec = {
+            "type": "page",
+            "id": new,
+            "version": 1,
+            "alive": True,
+            "parent_id": col["id"],
+            "parent_table": "collection",
+            "space_id": sid,
+            **n().meta(),
+            "properties": {"title": [[title]]},
+        }
         ops = [op(sid, "block", new, [], "set", rec)] + _property_ops(col, new, properties or {})
     else:
         if properties:
             raise ToolError("properties only apply to database rows; parent is a plain page.")
         sid = parent["space_id"]
-        rec = {"type": "page", "id": new, "version": 1, "alive": True, "parent_id": pid,
-               "parent_table": "block", "space_id": sid, **n().meta(), "properties": {"title": [[title]]}}
+        rec = {
+            "type": "page",
+            "id": new,
+            "version": 1,
+            "alive": True,
+            "parent_id": pid,
+            "parent_table": "block",
+            "space_id": sid,
+            **n().meta(),
+            "properties": {"title": [[title]]},
+        }
         ops = [op(sid, "block", new, [], "set", rec), op(sid, "block", pid, ["content"], "listAfter", {"id": new})]
     ops += _block_ops(sid, new, "block", markdown_to_specs(markdown))
     n().save(sid, ops)
@@ -387,12 +461,32 @@ def _property_ops(col: dict[str, Any], row_id: str, values: dict[str, Any]) -> l
             for tag in value if isinstance(value, list) else [value]:
                 if tag is not None and str(tag) not in known:
                     known.add(str(tag))
-                    opt = {"id": str(uuid.uuid4()), "value": str(tag), "color": TAG_COLORS[len(known) % len(TAG_COLORS)]}
-                    ops.append(op(sid, "collection", col["id"], ["schema", key, "options"], "updateCollectionPropertySchema",
-                                  {"primitiveOp": {"command": "keyedObjectListAfter", "args": {"value": opt}}}))
+                    opt = {
+                        "id": str(uuid.uuid4()),
+                        "value": str(tag),
+                        "color": TAG_COLORS[len(known) % len(TAG_COLORS)],
+                    }
+                    ops.append(
+                        op(
+                            sid,
+                            "collection",
+                            col["id"],
+                            ["schema", key, "options"],
+                            "updateCollectionPropertySchema",
+                            {"primitiveOp": {"command": "keyedObjectListAfter", "args": {"value": opt}}},
+                        )
+                    )
         enc = encode_property(p["type"], value)
-        ops.append(op(sid, "block", row_id, ["properties", key], "updateBlockPropertyValue",
-                      {"primitiveOp": {"command": "set", "args": enc}}))
+        ops.append(
+            op(
+                sid,
+                "block",
+                row_id,
+                ["properties", key],
+                "updateBlockPropertyValue",
+                {"primitiveOp": {"command": "set", "args": enc}},
+            )
+        )
     return ops
 
 
@@ -420,7 +514,9 @@ def notion_update_page(page_id: str, title: str | None = None, properties: dict[
 
 
 @mcp.tool(annotations=EDIT)
-def notion_tag(page_id: str, property: str = "Tags", add: list[str] | None = None, remove: list[str] | None = None) -> str:
+def notion_tag(
+    page_id: str, property: str = "Tags", add: list[str] | None = None, remove: list[str] | None = None
+) -> str:
     """Add/remove tags on a multi_select property of a database row (or set a select/status).
 
     Unknown tag names are created in the database schema automatically.
@@ -462,10 +558,19 @@ def _comments(page: dict[str, Any]) -> list[dict[str, Any]]:
         d = discussions.get(did)
         if not d:
             continue
-        msgs = [{"id": c, "by": comments[c].get("created_by_id"), "text": plain(comments[c].get("text"))}
-                for c in d.get("comments") or [] if c in comments and comments[c].get("alive") is not False]
-        threads.append({"discussion_id": did, "resolved": d.get("resolved", False),
-                        "on_block": d.get("parent_id"), "comments": msgs})
+        msgs = [
+            {"id": c, "by": comments[c].get("created_by_id"), "text": plain(comments[c].get("text"))}
+            for c in d.get("comments") or []
+            if c in comments and comments[c].get("alive") is not False
+        ]
+        threads.append(
+            {
+                "discussion_id": did,
+                "resolved": d.get("resolved", False),
+                "on_block": d.get("parent_id"),
+                "comments": msgs,
+            }
+        )
     return threads
 
 
@@ -488,18 +593,66 @@ def notion_comment(text: str, page_id: str | None = None, discussion_id: str | N
         did = normalize_id(discussion_id)
         d = n().one("discussion", did)
         sid = d["space_id"]
-        ops = [op(sid, "comment", cid, [], "set", {"id": cid, "version": 1, "alive": True, "parent_id": did,
-                                                  "parent_table": "discussion", "space_id": sid, "text": [[text]], **meta}),
-               op(sid, "discussion", did, ["comments"], "listAfter", {"id": cid})]
+        ops = [
+            op(
+                sid,
+                "comment",
+                cid,
+                [],
+                "set",
+                {
+                    "id": cid,
+                    "version": 1,
+                    "alive": True,
+                    "parent_id": did,
+                    "parent_table": "discussion",
+                    "space_id": sid,
+                    "text": [[text]],
+                    **meta,
+                },
+            ),
+            op(sid, "discussion", did, ["comments"], "listAfter", {"id": cid}),
+        ]
     else:
         pid = normalize_id(page_id)
         sid = n().one("block", pid)["space_id"]
         did = str(uuid.uuid4())
-        ops = [op(sid, "discussion", did, [], "set", {"id": did, "version": 1, "parent_id": pid, "parent_table": "block",
-                                                     "space_id": sid, "resolved": False, "comments": [cid]}),
-               op(sid, "comment", cid, [], "set", {"id": cid, "version": 1, "alive": True, "parent_id": did,
-                                                  "parent_table": "discussion", "space_id": sid, "text": [[text]], **meta}),
-               op(sid, "block", pid, ["discussions"], "listAfter", {"id": did})]
+        ops = [
+            op(
+                sid,
+                "discussion",
+                did,
+                [],
+                "set",
+                {
+                    "id": did,
+                    "version": 1,
+                    "parent_id": pid,
+                    "parent_table": "block",
+                    "space_id": sid,
+                    "resolved": False,
+                    "comments": [cid],
+                },
+            ),
+            op(
+                sid,
+                "comment",
+                cid,
+                [],
+                "set",
+                {
+                    "id": cid,
+                    "version": 1,
+                    "alive": True,
+                    "parent_id": did,
+                    "parent_table": "discussion",
+                    "space_id": sid,
+                    "text": [[text]],
+                    **meta,
+                },
+            ),
+            op(sid, "block", pid, ["discussions"], "listAfter", {"id": did}),
+        ]
     n().save(sid, ops)
     return out({"comment_id": cid, "discussion_id": did})
 

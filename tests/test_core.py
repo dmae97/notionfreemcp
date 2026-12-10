@@ -21,16 +21,36 @@ def test_markdown_roundtrip():
     md = "# T\n## S\n### s\n- a\n1. b\n- [ ] todo\n- [x] done\n> q\n---\n```py\nx = 1\n```\npara"
     specs = markdown_to_specs(md)
     assert [k for k, _ in specs] == [
-        "header", "sub_header", "sub_sub_header", "bulleted_list", "numbered_list",
-        "to_do", "to_do", "quote", "divider", "code", "text",
+        "header",
+        "sub_header",
+        "sub_sub_header",
+        "bulleted_list",
+        "numbered_list",
+        "to_do",
+        "to_do",
+        "quote",
+        "divider",
+        "code",
+        "text",
     ]
     blocks = [{"id": "x", "type": k, "properties": p} for k, p in specs]
     assert "\n".join(block_to_markdown(b) for b in blocks) == md
 
 
 def test_rich_text_mentions():
-    b = {"type": "text", "properties": {"title": [["see "], ["‣", [["p", "abc"]]], [" by "], ["‣", [["u", "u1"]]],
-                                                  [" "], ["docs", [["a", "https://x.y"]]]]}}
+    b = {
+        "type": "text",
+        "properties": {
+            "title": [
+                ["see "],
+                ["‣", [["p", "abc"]]],
+                [" by "],
+                ["‣", [["u", "u1"]]],
+                [" "],
+                ["docs", [["a", "https://x.y"]]],
+            ]
+        },
+    }
     assert block_to_markdown(b) == "see [page:abc] by @u1 [docs](https://x.y)"
 
 
@@ -52,11 +72,14 @@ def test_unwrap_handles_both_shapes_and_no_access():
     assert unwrap(None) is None
 
 
-@pytest.mark.parametrize("ref", [
-    "https://www.notion.so/ws/My-Page-1a2b3c4d5e6f47a8b9c0d1e2f3a4b5c6?pvs=4",
-    "1a2b3c4d5e6f47a8b9c0d1e2f3a4b5c6",
-    "1a2b3c4d-5e6f-47a8-b9c0-d1e2f3a4b5c6",
-])
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "https://www.notion.so/ws/My-Page-1a2b3c4d5e6f47a8b9c0d1e2f3a4b5c6?pvs=4",
+        "1a2b3c4d5e6f47a8b9c0d1e2f3a4b5c6",
+        "1a2b3c4d-5e6f-47a8-b9c0-d1e2f3a4b5c6",
+    ],
+)
 def test_normalize_id(ref):
     assert server.normalize_id(ref) == "1a2b3c4d-5e6f-47a8-b9c0-d1e2f3a4b5c6"
 
@@ -67,15 +90,43 @@ class FakeTab:
     def __init__(self):
         meta = {"alive": True, "space_id": SID}
         self.db = {
-            ("block", PAGE): {"id": PAGE, "type": "page", "parent_id": "root", "parent_table": "space", "content": [DBB],
-                              "properties": {"title": [["Home"]]}, "discussions": [DISC], **meta},
-            ("block", DBB): {"id": DBB, "type": "collection_view", "collection_id": COL, "view_ids": ["v1"],
-                             "parent_id": PAGE, "parent_table": "block", **meta},
-            ("collection", COL): {"id": COL, "parent_id": DBB, "name": [["Tasks"]], **meta, "schema": {
-                "title": {"name": "Name", "type": "title"},
-                "tg01": {"name": "Tags", "type": "multi_select", "options": [{"id": "o1", "value": "old"}]}}},
-            ("block", ROW): {"id": ROW, "type": "page", "parent_id": COL, "parent_table": "collection",
-                             "properties": {"title": [["row"]], "tg01": [["old,keep"]]}, **meta},
+            ("block", PAGE): {
+                "id": PAGE,
+                "type": "page",
+                "parent_id": "root",
+                "parent_table": "space",
+                "content": [DBB],
+                "properties": {"title": [["Home"]]},
+                "discussions": [DISC],
+                **meta,
+            },
+            ("block", DBB): {
+                "id": DBB,
+                "type": "collection_view",
+                "collection_id": COL,
+                "view_ids": ["v1"],
+                "parent_id": PAGE,
+                "parent_table": "block",
+                **meta,
+            },
+            ("collection", COL): {
+                "id": COL,
+                "parent_id": DBB,
+                "name": [["Tasks"]],
+                **meta,
+                "schema": {
+                    "title": {"name": "Name", "type": "title"},
+                    "tg01": {"name": "Tags", "type": "multi_select", "options": [{"id": "o1", "value": "old"}]},
+                },
+            },
+            ("block", ROW): {
+                "id": ROW,
+                "type": "page",
+                "parent_id": COL,
+                "parent_table": "collection",
+                "properties": {"title": [["row"]], "tg01": [["old,keep"]]},
+                **meta,
+            },
             ("discussion", DISC): {"id": DISC, "parent_id": PAGE, "comments": [CMT], **meta},
             ("comment", CMT): {"id": CMT, "text": [["hi"]], "created_by_id": UID, **meta},
         }
@@ -89,7 +140,9 @@ class FakeTab:
             for r in body["requests"]:
                 p = r["pointer"]
                 rec = self.db.get((p["table"], p["id"]))
-                rm.setdefault(p["table"], {})[p["id"]] = {"value": {"value": rec, "role": "editor"} if rec else {"role": "none"}}
+                rm.setdefault(p["table"], {})[p["id"]] = {
+                    "value": {"value": rec, "role": "editor"} if rec else {"role": "none"}
+                }
             return {"recordMap": rm}
         if endpoint.startswith("queryCollection"):
             return {"result": {"reducerResults": {"collection_group_results": {"blockIds": [ROW]}}}, "recordMap": {}}
