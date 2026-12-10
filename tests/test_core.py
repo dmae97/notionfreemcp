@@ -9,7 +9,9 @@ from notionfreemcp.md import (
     block_to_markdown,
     decode_property,
     encode_property,
+    inline,
     markdown_to_specs,
+    rich_md,
 )
 
 SID = "11111111-1111-4111-8111-111111111111"
@@ -35,6 +37,60 @@ def test_markdown_roundtrip():
     ]
     blocks = [{"id": "x", "type": k, "properties": p} for k, p in specs]
     assert "\n".join(block_to_markdown(b) for b in blocks) == md
+
+
+@pytest.mark.parametrize(
+    "md,rich",
+    [
+        ("plain", [["plain"]]),
+        ("a **b** c", [["a "], ["b", [["b"]]], [" c"]]),
+        ("*i* and _u_", [["i", [["i"]]], [" and "], ["u", [["i"]]]]),
+        ("~~s~~ `x*y`", [["s", [["s"]]], [" "], ["x*y", [["c"]]]]),
+        ("[docs](https://x.y/a?b=1)", [["docs", [["a", "https://x.y/a?b=1"]]]]),
+        (
+            "**bold [link](u) *bi***",
+            [["bold ", [["b"]]], ["link", [["b"], ["a", "u"]]], [" ", [["b"]]], ["bi", [["b"], ["i"]]]],
+        ),
+        ("*a **b** c*", [["a ", [["i"]]], ["b", [["i"], ["b"]]], [" c", [["i"]]]]),
+        ("**a** and **b**", [["a", [["b"]]], [" and "], ["b", [["b"]]]]),
+        ("***both***", [["both", [["b"], ["i"]]]]),
+        (r"literal \*not\* italic", [["literal *not* italic"]]),
+        ("snake_case_name and 2 * 3 * 4", [["snake_case_name and 2 * 3 * 4"]]),
+    ],
+)
+def test_inline_markdown(md, rich):
+    assert inline(md) == rich
+
+
+@pytest.mark.parametrize(
+    "md",
+    [
+        "a **b** c",
+        "*i* x",
+        "~~s~~ `c`",
+        "[t](https://x)",
+        "**[t](u)**",
+        r"lit \*x\*",
+        "**b *bi***",
+        "*a **b** c*",
+        "**a** and **b**",
+    ],
+)
+def test_inline_roundtrip(md):
+    assert inline(rich_md(inline(md))) == inline(md)
+
+
+def test_rich_md_nests_adjacent_marks():
+    assert rich_md([["b ", [["b"]]], ["bi", [["b"], ["i"]]]]) == "**b *bi***"
+    assert rich_md([["a ", [["b"]]], ["c"]]) == "**a** c"  # fence never follows whitespace
+
+
+def test_inline_reaches_blocks_and_comments(fake):
+    specs = markdown_to_specs("# **H**\n- [ ] *t*\n> [q](u)")
+    assert [s[1]["title"] for s in specs] == [[["H", [["b"]]]], [["t", [["i"]]]], [["q", [["a", "u"]]]]]
+    new = json.loads(server.notion_comment("see **this**", page_id=PAGE))
+    assert fake.db[("comment", new["comment_id"])]["text"] == [["see "], ["this", [["b"]]]]
+    assert json.loads(server.notion_list_comments(PAGE))[-1]["comments"][0]["text"] == "see **this**"
 
 
 def test_rich_text_mentions():

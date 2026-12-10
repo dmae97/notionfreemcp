@@ -21,8 +21,10 @@ from .md import (
     block_to_markdown,
     decode_property,
     encode_property,
+    inline,
     markdown_to_specs,
     plain,
+    rich_md,
 )
 
 
@@ -559,7 +561,7 @@ def _comments(page: dict[str, Any]) -> list[dict[str, Any]]:
         if not d:
             continue
         msgs = [
-            {"id": c, "by": comments[c].get("created_by_id"), "text": plain(comments[c].get("text"))}
+            {"id": c, "by": comments[c].get("created_by_id"), "text": rich_md(comments[c].get("text"))}
             for c in d.get("comments") or []
             if c in comments and comments[c].get("alive") is not False
         ]
@@ -607,7 +609,7 @@ def notion_comment(text: str, page_id: str | None = None, discussion_id: str | N
                     "parent_id": did,
                     "parent_table": "discussion",
                     "space_id": sid,
-                    "text": [[text]],
+                    "text": inline(text),
                     **meta,
                 },
             ),
@@ -647,7 +649,7 @@ def notion_comment(text: str, page_id: str | None = None, discussion_id: str | N
                     "parent_id": did,
                     "parent_table": "discussion",
                     "space_id": sid,
-                    "text": [[text]],
+                    "text": inline(text),
                     **meta,
                 },
             ),
