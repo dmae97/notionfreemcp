@@ -1,6 +1,6 @@
 [project]
 name = "notionfreemcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "MCP server for Notion through your logged-in browser session (no API token, no integration)"
 readme = "README.md"
 license = "MIT"
@@ -15,7 +15,7 @@ Repository = "https://github.com/dmae97/notionfreemcp"
 dev = ["pytest>=8", "ruff>=0.6"]
 
 [project.scripts]
-notionfreemcp = "notionfreemcp.server:main"
+notionfreemcp = "notionfreemcp.cli:main"
 
 [build-system]
 requires = ["hatchling"]
