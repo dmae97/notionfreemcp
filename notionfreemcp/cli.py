@@ -315,12 +315,12 @@ def _strip_managed_block(content: str) -> str:
 
 
 def _resolve_hook_command(event: str, *, headless: bool, fail_open: bool) -> str:
-    py_exe = Path(sys.executable).resolve()
+    py_exe = Path(sys.executable)
     cli_bin = py_exe.parent / "notionfreemcp"
     if cli_bin.exists():
-        base = shlex.quote(str(cli_bin))
+        base = shlex.quote(str(cli_bin.absolute()))
     else:
-        base = f"{shlex.quote(str(py_exe))} -B -m notionfreemcp.cli"
+        base = f"{shlex.quote(str(py_exe.absolute()))} -B -m notionfreemcp.cli"
     parts = [base, "journal"]
     if event == "pre-push":
         parts.append("--from-pre-push")

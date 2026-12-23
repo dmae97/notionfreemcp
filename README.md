@@ -2,18 +2,18 @@
 
 # notionfreemcp
 
-**API 토큰 없이, integration 없이. 지금 로그인한 Notion 세션 그대로 AI에게 워크스페이스를 연결하는 MCP 서버**
+**API 토큰 없이 로그인된 Notion 세션 그대로 AI와 CLI에 워크스페이스를 연결하는 MCP 서버**
 
 [![CI](https://github.com/dmae97/notionfreemcp/actions/workflows/ci.yml/badge.svg)](https://github.com/dmae97/notionfreemcp/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![MCP](https://img.shields.io/badge/MCP-stdio-000000)](https://modelcontextprotocol.io/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-<img src="docs/demo.gif" alt="notionfreemcp 데모: MCP 도구 호출(왼쪽)과 실시간으로 바뀌는 Notion 화면(오른쪽)" width="100%">
+<img src="docs/demo.gif" alt="notionfreemcp 데모. 왼쪽은 MCP 도구 호출, 오른쪽은 실시간으로 바뀌는 Notion 화면이다." width="100%">
 
-<sub>실제 녹화. 왼쪽은 MCP 클라이언트의 도구 호출과 응답, 오른쪽은 같은 시점의 Notion 화면이다. 페이지 읽기 → Markdown으로 페이지 생성 → 본문 추가 → 태그 → 댓글·답글 → 태그로 DB 조회.</sub>
+<sub>실제 녹화. 왼쪽은 MCP 클라이언트의 도구 호출과 응답, 오른쪽은 같은 시점의 Notion 화면이다.</sub>
 
-[설치](#설치) · [MCP 클라이언트 연결](#mcp-클라이언트-연결) · [사용 예](#사용-예) · [도구 목록](#도구-목록) · [문제 해결](#문제-해결)
+[설치](#설치) · [MCP 클라이언트 연결](#mcp-클라이언트-연결) · [도구 목록](#도구-목록) · [자동 일지 CLI](#자동-일지-cli와-git-훅) · [문제 해결](#문제-해결)
 
 </div>
 
@@ -21,22 +21,17 @@
 
 ## 무엇이 다른가
 
-공식 Notion MCP와 Notion API는 integration을 만들고 페이지마다 "연결"을 눌러 공유해야 보인다. notionfreemcp는 그 과정이 없다.
+공식 Notion API는 integration을 만들고 페이지마다 공유를 눌러야 한다. notionfreemcp는 Chrome DevTools Protocol(CDP)로 로그인된 `app.notion.com` 또는 `www.notion.so` 탭에 붙어 Notion 웹앱의 `/api/v3` 요청을 실행한다.
 
-chrome-devtools MCP처럼 Chrome DevTools Protocol(CDP)로 로그인된 `notion.so` 탭에 붙어서, Notion 웹앱이 스스로 쓰는 `/api/v3` 요청을 그 탭 안에서 실행한다. 그래서 **브라우저에서 내가 볼 수 있는 페이지는 AI도 전부 본다.**
-
-| | 공식 API / 공식 MCP | notionfreemcp |
+| 항목 | 공식 API / 공식 MCP | notionfreemcp |
 |---|---|---|
 | 인증 | integration 토큰 또는 OAuth | 브라우저 로그인 세션 |
-| 볼 수 있는 범위 | integration에 공유한 페이지만 | 내 계정이 볼 수 있는 전부 |
-| 검색 | 제목만 | 제목 + 본문 (Quick Find와 같음) |
-| 설정 | integration 생성, 페이지마다 공유 | Chrome 하나 띄우기 |
-
-할 수 있는 것: 워크스페이스 탐색, 본문 검색, 페이지 읽기(Markdown), 페이지·DB 행 생성, 본문 추가, 속성 변경, 태그 추가/제거, 댓글과 답글, 휴지통 이동.
+| 접근 범위 | 공유된 페이지만 | 계정이 볼 수 있는 전체 |
+| 검색 | 제목 위주 | 제목과 본문, BM25F + RRF 재정렬 |
+| 설정 | integration 생성 및 공유 | 디버깅 포트 Chrome 실행 |
 
 ```
-AI 클라이언트 ──stdio──> notionfreemcp ──CDP(9222)──> Chrome의 notion.so 탭 ──fetch──> notion.so/api/v3
-                                                     (내 쿠키로 요청)
+AI 클라이언트 ──stdio──> notionfreemcp ──CDP(9222)──> Chrome Notion 탭 ──fetch──> /api/v3
 ```
 
 ---
@@ -45,59 +40,46 @@ AI 클라이언트 ──stdio──> notionfreemcp ──CDP(9222)──> Chrom
 
 ### 요구 사항
 
-- Python 3.10+ 그리고 [uv](https://docs.astral.sh/uv/) (권장) 또는 pip
-- Google Chrome (또는 Chromium, Edge 같은 Chromium 계열 브라우저)
+- Python 3.10 이상, [uv](https://docs.astral.sh/uv/) 또는 pip
+- Google Chrome, Chromium, Edge 등 Chromium 계열 브라우저
 - Notion 계정
 
-### 1단계: 디버깅 포트를 연 Chrome 띄우기
+### 1단계. 디버깅 포트를 연 Chrome 실행
 
-**전용 프로필로 띄운다.** Chrome 136부터 보안상 기본 프로필에서는 `--remote-debugging-port`가 무시되므로 `--user-data-dir`로 따로 폴더를 지정해야 한다. 이 프로필에 Notion 로그인이 저장되어 다음부터는 다시 로그인할 필요가 없다.
+Chrome 136부터 기본 프로필에서는 `--remote-debugging-port`가 무시된다. 전용 `--user-data-dir` 폴더를 지정해 한 번 로그인하면 세션이 유지된다.
 
-<details open>
-<summary><b>macOS</b></summary>
+**Linux (헤드리스 포함)**
+
+```bash
+google-chrome \
+  --headless=new \
+  --remote-debugging-port=9222 \
+  --remote-debugging-address=127.0.0.1 \
+  --user-data-dir="$HOME/.notionfreemcp-chrome" \
+  https://app.notion.com
+```
+
+**macOS**
 
 ```bash
 "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
   --remote-debugging-port=9222 \
   --user-data-dir="$HOME/.notionfreemcp-chrome" \
-  https://www.notion.so
+  https://app.notion.com
 ```
-</details>
 
-<details>
-<summary><b>Windows (PowerShell)</b></summary>
+**Windows (PowerShell)**
 
 ```powershell
 & "C:\Program Files\Google\Chrome\Application\chrome.exe" `
   --remote-debugging-port=9222 `
   --user-data-dir="$env:USERPROFILE\.notionfreemcp-chrome" `
-  https://www.notion.so
-```
-</details>
-
-<details>
-<summary><b>Linux</b></summary>
-
-```bash
-google-chrome \
-  --remote-debugging-port=9222 \
-  --user-data-dir="$HOME/.notionfreemcp-chrome" \
-  https://www.notion.so
-```
-</details>
-
-열린 창에서 Notion에 **한 번 로그인**한다. 그다음 연결을 확인한다.
-
-```bash
-curl -s http://127.0.0.1:9222/json/version
-# {"Browser": "Chrome/...", "webSocketDebuggerUrl": "ws://..."} 가 나오면 성공
+  https://app.notion.com
 ```
 
-> **WSL에서 Windows Chrome을 쓸 때**: WSL에서 Windows의 127.0.0.1:9222가 바로 보이지 않으면 `.wslconfig`에 `networkingMode=mirrored`를 켜거나, `NOTION_CDP_URL=http://<윈도우 호스트 IP>:9222`를 지정한다.
+### 2단계. 서버 설치
 
-### 2단계: 서버 설치
-
-**설치 없이 바로 실행 (권장)**
+**설치 없이 바로 실행**
 
 ```bash
 uvx --from git+https://github.com/dmae97/notionfreemcp notionfreemcp
@@ -107,7 +89,7 @@ uvx --from git+https://github.com/dmae97/notionfreemcp notionfreemcp
 
 ```bash
 uv tool install git+https://github.com/dmae97/notionfreemcp
-notionfreemcp   # 대기 상태가 되면 정상. Ctrl+C로 종료
+notionfreemcp doctor
 ```
 
 **소스에서 설치 (개발용)**
@@ -116,35 +98,18 @@ notionfreemcp   # 대기 상태가 되면 정상. Ctrl+C로 종료
 git clone https://github.com/dmae97/notionfreemcp
 cd notionfreemcp
 uv venv && uv pip install -e '.[dev]'
-.venv/bin/notionfreemcp
+.venv/bin/notionfreemcp doctor
 ```
-
-<details>
-<summary>uv 없이 pip로</summary>
-
-```bash
-python -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
-pip install git+https://github.com/dmae97/notionfreemcp
-```
-</details>
 
 ---
 
 ## MCP 클라이언트 연결
 
-모든 클라이언트에서 설정은 같다. 실행 명령 하나, 필요하면 환경변수 하나.
-
-<details open>
-<summary><b>Claude Code</b></summary>
+인자 없이 실행하면 stdio MCP 서버로 동작한다.
 
 ```bash
 claude mcp add notion -- uvx --from git+https://github.com/dmae97/notionfreemcp notionfreemcp
 ```
-</details>
-
-<details>
-<summary><b>Claude Desktop</b> (<code>claude_desktop_config.json</code>)</summary>
 
 ```json
 {
@@ -156,176 +121,86 @@ claude mcp add notion -- uvx --from git+https://github.com/dmae97/notionfreemcp 
   }
 }
 ```
-
-설정 파일 위치: macOS `~/Library/Application Support/Claude/claude_desktop_config.json`, Windows `%APPDATA%\Claude\claude_desktop_config.json`
-</details>
-
-<details>
-<summary><b>Cursor</b> (<code>~/.cursor/mcp.json</code>)</summary>
-
-```json
-{
-  "mcpServers": {
-    "notion": {
-      "command": "uvx",
-      "args": ["--from", "git+https://github.com/dmae97/notionfreemcp", "notionfreemcp"]
-    }
-  }
-}
-```
-</details>
-
-<details>
-<summary><b>VS Code</b> (<code>.vscode/mcp.json</code>)</summary>
-
-```json
-{
-  "servers": {
-    "notion": {
-      "type": "stdio",
-      "command": "uvx",
-      "args": ["--from", "git+https://github.com/dmae97/notionfreemcp", "notionfreemcp"]
-    }
-  }
-}
-```
-</details>
-
-<details>
-<summary><b>Codex CLI</b> (<code>~/.codex/config.toml</code>)</summary>
-
-```toml
-[mcp_servers.notion]
-command = "uvx"
-args = ["--from", "git+https://github.com/dmae97/notionfreemcp", "notionfreemcp"]
-```
-</details>
 
 ### 환경변수
 
 | 변수 | 기본값 | 설명 |
 |---|---|---|
-| `NOTION_CDP_URL` | `http://127.0.0.1:9222` | Chrome DevTools 주소. 포트나 호스트가 다르면 지정 |
+| `NOTION_CDP_URL` | `http://127.0.0.1:9222` | Chrome DevTools 주소 |
+| `NOTION_AUTO_HEADLESS` | `0` | `1`이면 로컬 CDP 미연결 시 헤드리스 Chrome 자동 실행 |
+| `NOTION_CHROME_USER_DATA_DIR` | `~/.notionfreemcp-chrome` | 헤드리스 자동 실행 프로필 경로 |
+| `NOTION_CHROME_BIN` | 자동 탐색 | Chrome 실행 파일 경로 |
+| `NOTION_CHROME_LAUNCHER` | `auto` | `auto`, `native`, `wsl-windows` 중 선택 |
+| `NOTION_TAB_READY_TIMEOUT` | `15` | 새 탭 준비 및 헤드리스 기동 대기 초 |
+| `NOTION_CACHE_TTL` | `15` | 워크스페이스·컬렉션·뷰 메타데이터 캐시 초 (`0`이면 비활성) |
 
-예: `"env": { "NOTION_CDP_URL": "http://127.0.0.1:9333" }`
-
-열린 `notion.so` 탭이 있으면 그 탭을 쓰고, 없으면 서버가 새 탭을 연다.
-
----
-
-## 사용 예
-
-AI에게 평소 말투로 시키면 된다. 아래는 실제로 호출되는 도구 흐름이다.
-
-**워크스페이스 둘러보기**
-
-> "내 노션에 어떤 워크스페이스가 있어? 최근에 고친 페이지 10개 보여줘"
-
-`notion_workspaces` → `notion_search(query="", sort="lastEdited", limit=10)`
-
-**원하는 내용 찾아서 읽기**
-
-> "회의록 중에 '출시 일정' 얘기 나온 페이지 찾아서 요약해줘"
-
-`notion_search(query="출시 일정")` → 결과마다 본문 스니펫과 위치 확인 → `notion_read_page(page_id)`
-
-**하위 페이지와 DB 타고 들어가기**
-
-`notion_read_page`는 하위 항목을 이렇게 보여준다. 이 id를 다시 넘기면 된다.
-
-```
-[page] 2026 로드맵 (id: 3a1f...)
-[database] (id: 9c2e...)
-```
-
-**DB 조회**
-
-> "할 일 DB에서 태그가 AI인 것만"
-
-`notion_get_database(database_id)` → `notion_query_database(database_id, where={"Tags": "AI"})`
-
-**페이지 쓰기**
-
-> "프로젝트 페이지 아래 '주간 회고' 페이지 만들고 체크리스트 넣어줘"
-
-```python
-notion_create_page(
-    parent_id="https://www.notion.so/Project-3a1f...",  # URL 그대로 넣어도 된다
-    title="주간 회고",
-    markdown="""## 잘한 것
-- 배포 자동화
-## 다음 주
-- [ ] 문서 정리
-- [x] 버그 수정""",
-)
-```
-
-**DB 행 만들기와 태그**
-
-```python
-notion_create_page(parent_id=DB_ID, title="논문 리뷰", properties={"Tags": ["AI", "연구"]})
-notion_tag(page_id=ROW_ID, property="Tags", add=["완료"], remove=["진행중"])
-```
-
-DB 스키마에 없는 태그 이름은 자동으로 옵션에 추가된다.
-
-**댓글과 답글**
-
-```python
-notion_comment(page_id=PAGE_ID, text="이 부분 수치 확인 부탁")  # 새 스레드 → discussion_id 반환
-notion_comment(discussion_id=DISC_ID, text="확인했습니다")  # 답글
-notion_list_comments(page_id=PAGE_ID)
-```
+Notion 마케팅 페이지(`www.notion.com`)로 리다이렉트되거나 `/api/v3`가 HTML 404를 반환하면 `app.notion.com`과 `www.notion.so` 사이에서 자동으로 전환한다. 429 및 5xx 응답은 `Retry-After` 헤더 또는 지터가 적용된 백오프로 최대 3회 재시도한다.
 
 ---
 
 ## 도구 목록
 
+MCP 도구는 총 15개다. 모든 id 인자는 32자 id, 하이픈 UUID, Notion URL을 받는다.
+
 | 도구 | 종류 | 하는 일 |
 |---|---|---|
-| `notion_workspaces` | 읽기 | 접근 가능한 워크스페이스와 id |
-| `notion_search` | 읽기 | 제목 + 본문 검색. 결과에 스니펫과 소속 페이지. 빈 query면 최근 수정 순 |
-| `notion_read_page` | 읽기 | 제목, DB 행 속성, 본문 Markdown, 댓글. `depth`, `max_blocks`로 범위 조절 |
-| `notion_get_database` | 읽기 | DB 스키마, 속성 타입, 태그·선택 옵션 |
-| `notion_query_database` | 읽기 | DB 행 목록. `search` 텍스트, `where` 속성 필터 |
-| `notion_list_comments` | 읽기 | 댓글 스레드(discussion_id, 해결 여부, 메시지) |
-| `notion_create_page` | 쓰기 | 하위 페이지 또는 DB 행 생성. Markdown 본문, 행 속성 |
-| `notion_append` | 쓰기 | 페이지 끝에 Markdown 추가 |
-| `notion_comment` | 쓰기 | 페이지에 댓글, 또는 스레드에 답글 |
-| `notion_update_page` | 수정 | 제목 변경, DB 행 속성 설정 |
-| `notion_tag` | 수정 | multi_select 태그 추가/제거, select/status 값 설정 |
-| `notion_trash_page` | 수정 | 휴지통으로 이동(Notion에서 30일 동안 복구 가능) |
+| `notion_workspaces` | 읽기 | 접근 가능한 워크스페이스 목록과 id |
+| `notion_search` | 읽기 | 제목·본문 검색. 관련도 정렬 시 한국어/CJK 바이그램 포함 BM25F + RRF 재정렬 및 중복 제거 |
+| `notion_read_page` | 읽기 | 제목, DB 행 속성, 본문 Markdown(표 포함), 댓글 |
+| `notion_get_database` | 읽기 | DB 스키마, 속성 타입, 옵션, 뷰 목록(id·이름·타입) |
+| `notion_query_database` | 읽기 | 뷰 지정(`view="all"` 또는 이름/id), `where` 연산자 필터(`contains`, `in`, `neq`, `gte`, `lte`, `gt`, `lt`, `is_empty`), 정렬 |
+| `notion_list_comments` | 읽기 | 댓글 스레드 조회 |
+| `notion_check_antislop` | 읽기 | 한국어·영어 텍스트 anti-AI-slop 5항목 점수(0-50) 산출 및 자동 정리 |
+| `notion_create_page` | 쓰기 | 하위 페이지 또는 DB 행 생성. 중첩 목록·표·콜아웃·수식 지원 |
+| `notion_append` | 쓰기 | 페이지 끝에 Markdown 블록 트리 추가 |
+| `notion_write_journal` | 쓰기 | Git 당일 작업 보고서를 생성하고 anti-AI-slop 통과 후 Notion에 idempotent 업서트 |
+| `notion_comment` | 쓰기 | 댓글 생성 및 스레드 답글 |
+| `notion_update_page` | 수정 | 제목 변경, DB 행 속성 수정 (`person`에 `"me"` 지원) |
+| `notion_tag` | 수정 | `multi_select` 태그 추가/제거, `select`/`status` 설정 |
+| `notion_sync_page` | 수정 | 블록 트리 LCS diff로 최소 변경만 반영. 기본값으로 하위 페이지·인라인 DB를 보호 |
+| `notion_trash_page` | 수정 | 휴지통으로 이동 (30일 복구 가능) |
 
-모든 id 인자는 32자 id, 하이픈 UUID, Notion URL을 모두 받는다.
+### 지원하는 Markdown과 속성
 
-### 지원하는 Markdown
+블록은 제목(`#`~`###`), 중첩 글머리·번호·할 일 목록, 인용(`>`), GitHub 스타일 콜아웃(`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`), 코드 블록(```` ``` ```` / `~~~`), GFM 표(`| a | b |`), 수식(`$$ ... $$`), 구분선(`---`)을 지원한다.
 
-| 쓰기 | Notion 블록 |
-|---|---|
-| `# ` `## ` `### ` | 제목 1·2·3 |
-| `- ` `* ` | 글머리 목록 |
-| `1. ` | 번호 목록 |
-| `- [ ]` `- [x]` | 할 일 |
-| `> ` | 인용 |
-| ```` ```lang ```` | 코드 블록 |
-| `---` | 구분선 |
-| 그 외 줄 | 텍스트 |
+인라인 서식은 `**굵게**`, `*기울임*`, `_기울임_`, `~~취소~~`, `` `코드` ``, `[링크](https://...)`, 중첩 서식, 백슬래시 이스케이프를 지원한다.
 
-인라인 서식은 본문, 목록, 할 일, 인용, 댓글 어디에서나 Notion 서식으로 들어가고, 읽을 때 같은 Markdown으로 돌아온다.
+DB 속성은 `title`, `text`, `number`(bool·NaN·Inf 거부), `checkbox`, `select`, `multi_select`, `status`, `date`(단일 날짜·범위·일시 ISO 검증), `url`, `person`, `relation`을 인코딩하고 디코딩한다. `formula`, `created_time`, `created_by`, `last_edited_time`, `last_edited_by`, `rollup`은 읽기 전용으로 보호한다.
 
-| 쓰기 | Notion 서식 |
-|---|---|
-| `**굵게**` | 굵게 |
-| `*기울임*` `_기울임_` | 기울임 |
-| `***둘 다***`, `**굵게 *안쪽 기울임***` | 겹친 서식 |
-| `~~취소~~` | 취소선 |
-| `` `코드` `` | 인라인 코드 |
-| `[텍스트](https://...)` | 링크 |
-| `\*별표\*` | 서식 없이 별표 그대로 |
+---
 
-`snake_case`나 `2 * 3 * 4`처럼 단어 안의 밑줄, 공백으로 둘러싼 별표는 서식으로 바뀌지 않는다.
+## 자동 일지 CLI와 Git 훅
 
-읽기에서는 페이지·사용자 멘션과 날짜가 `[page:id]`, `@user-id` 형태로 보인다.
+`notionfreemcp` CLI는 MCP 서버 외에 연결 점검, anti-AI-slop 검사, Git 푸시 연동 자동 일지 발행을 제공한다.
+
+```bash
+# 연결 점검 (헤드리스 자동 기동)
+notionfreemcp doctor --headless
+
+# 문서 anti-AI-slop 검사 (0-50점, 5개 항목)
+notionfreemcp antislop --file README.md --min-score 35
+
+# 당일 Git 작업 보고서 미리보기 (Notion 쓰기 없음)
+notionfreemcp journal --dry-run --json
+
+# 로컬 .git/config + .git/hooks/pre-push에 자동 보고 훅 설치 (Git에 추적되지 않음)
+notionfreemcp hook install \
+  --event pre-push \
+  --target <notion-page-or-db-id> \
+  --headless \
+  --source GitHub \
+  --role 개발 \
+  --min-score 40 \
+  --fail-open
+
+notionfreemcp hook status
+notionfreemcp hook uninstall --purge-config
+```
+
+대상 id가 일반 페이지이고 내부에 인라인 DB가 하나 있으면 해당 DB를 자동으로 찾는다. 같은 날짜·같은 저장소·같은 출처 행이 있으면 `notion_update_page`와 `notion_sync_page`로 기존 행을 갱신하므로 중복 행이 생기지 않는다. 훅 실행을 한 번 건너뛰려면 `NOTION_JOURNAL_SKIP=1 git push`를 사용한다.
+
+타깃 id, 프로필 경로, 작성자 설정은 모두 `.git/config`의 `notionfreemcp.*` 로컬 섹션에만 저장한다. 공개 저장소에 개인 정보나 Notion id를 커밋하지 않아도 된다.
 
 ---
 
@@ -333,49 +208,52 @@ notion_list_comments(page_id=PAGE_ID)
 
 | 증상 | 원인과 해결 |
 |---|---|
-| `Chrome DevTools not reachable at http://127.0.0.1:9222` | 디버깅 포트를 연 Chrome이 꺼져 있다. 1단계 명령으로 다시 띄운다. `--user-data-dir`를 빠뜨리면 Chrome 136+에서 포트가 열리지 않는다 |
-| `Notion session is logged out` | 그 Chrome 창에서 notion.so에 다시 로그인한다 |
-| `not found, deleted, or not visible to your account` | id가 틀렸거나, 휴지통에 있거나, 내 계정에 권한이 없다 |
-| 검색 결과가 비어 있음 | `workspace_id`를 지정해 보거나 `notion_workspaces`로 워크스페이스를 확인한다 |
-| `/api/v3/... -> 400` | Notion 웹앱 내부 API가 바뀌었을 수 있다. 이슈로 알려주면 고친다 |
+| `Chrome DevTools not reachable` | 디버깅 포트 Chrome이 꺼져 있다. `--headless=new`와 `--user-data-dir`로 실행하거나 `NOTION_AUTO_HEADLESS=1`을 사용한다 |
+| `Notion session redirected away from the app` | Chrome 프로필에서 `app.notion.com`에 다시 로그인한다 |
+| `not found, deleted, or not visible` | id가 틀렸거나 권한이 없다 |
+| `Anti-AI-slop gate failed` | 보고서 문장에 금지어, 과장 부사, 엠대시, 근거 없는 표현이 섞여 있다. `notionfreemcp antislop --clean`으로 확인한다 |
 
 ---
 
 ## 보안과 주의
 
-- **디버깅 포트는 열쇠다.** 9222 포트에 접근할 수 있는 프로그램은 그 Chrome의 로그인 세션을 쓸 수 있다. 신뢰하는 내 기기에서만 띄우고, 포트를 외부에 노출하지 않는다(기본은 127.0.0.1에만 열린다).
-- 전용 `--user-data-dir` 프로필을 쓰면 평소 브라우저의 다른 로그인과 분리된다.
-- 서버는 쿠키나 비밀번호를 읽거나 저장하지 않는다. 모든 요청은 브라우저 탭 안의 `fetch`로 실행된다.
-- Notion의 **비공식 내부 API**를 쓴다. Notion 웹앱이 업데이트되면 동작이 바뀔 수 있고, Notion 이용약관에 맞게 본인 계정으로만 쓴다.
-- 쓰기 도구는 실제 워크스페이스를 바꾼다. 처음에는 테스트 페이지에서 써 보길 권한다.
-
-## 한계
-
-- 인라인 서식은 굵게·기울임·취소선·코드·링크만 지원한다. 글자 색, 밑줄, 멘션을 새로 쓰는 기능은 없다.
-- `notion_query_database`는 DB의 첫 번째 뷰 결과를 받아 `where`로 걸러낸다. 뷰에 필터가 걸려 있으면 그 결과만 보인다.
-- 휴지통 비우기(영구 삭제)는 일부러 넣지 않았다.
+- 디버깅 포트 `9222`는 loopback(`127.0.0.1`)에만 열고 외부에 노출하지 않는다.
+- 헤드리스 자동 실행은 loopback 주소가 아니면 거부한다.
+- 서버는 쿠키나 비밀번호를 파일에 저장하지 않고 탭 내부 `fetch`로만 요청한다.
+- Notion 비공식 `/api/v3` API를 사용하므로 본인 계정 범위에서만 사용한다.
 
 ---
 
 ## 개발
 
 ```bash
-git clone https://github.com/dmae97/notionfreemcp && cd notionfreemcp
 uv venv && uv pip install -e '.[dev]'
 .venv/bin/ruff check . && .venv/bin/ruff format --check .
-.venv/bin/python -m pytest -q      # 가짜 /api/v3로 도는 단위 테스트, 브라우저 불필요
+.venv/bin/python -m pytest -v
+.venv/bin/notionfreemcp antislop --file README.md --min-score 35
 ```
-
-push와 PR마다 GitHub Actions가 Python 3.10, 3.13에서 같은 세 명령을 돌린다([`ci.yml`](.github/workflows/ci.yml)).
 
 구조:
 
 ```
 notionfreemcp/
-├─ cdp.py      CDP로 notion.so 탭에 붙어 /api/v3 fetch 실행, 재연결, 재시도
-├─ md.py       Notion 내부 블록 <-> Markdown, 속성 값 변환 (순수 함수)
-└─ server.py   레코드 읽기(get)·트랜잭션 쓰기(save) 위에 MCP 도구 12개
-docs/demo.gif  README 데모. 실제 MCP stdio 호출과 CDP 스크린샷으로 녹화
+├─ __init__.py   패키지 버전 (0.2.0)
+├─ cdp.py        app.notion.com 우선 탐색, 헤드리스 자동 기동, Retry-After 백오프, 404 호스트 전환
+├─ md.py         BlockSpec 트리 Markdown, 중첩 목록·표·콜아웃·수식, 전체 속성 코덱
+├─ diff.py       블록 트리 LCS diff, 최소 트랜잭션 패치, 하위 페이지 보호, 청크 분할
+├─ search.py     한국어/CJK 바이그램 포함 BM25F + RRF 검색 재정렬 및 중복 제거
+├─ antislop.py   한국어·영어 anti-AI-slop 5항목 채점기 및 결정론적 정리기
+├─ server.py     메타데이터 캐시 및 MCP 도구 15개
+├─ journal.py    Git 활동 수집, anti-AI-slop 보고서 생성, 스키마 적응형 idempotent 업서트
+└─ cli.py        MCP stdio 서버, doctor, antislop, journal, hook 관리 CLI
+tests/
+├─ test_cdp.py       CDP 호스트 판별, 헤드리스 가드, 404 전환, Retry-After 테스트
+├─ test_core.py      Markdown 트리, 표, 속성 코덱, 서버 도구 통합 테스트
+├─ test_diff.py      LCS diff, idempotency, 보호 블록, 청크 분할 테스트
+├─ test_search.py    토크나이저, BM25F+RRF 순위, 중복 제거 테스트
+├─ test_antislop.py  한국어·영어 slop 탐지, 코드 면제, 리듬 지표, 정리 테스트
+└─ test_journal.py   Git 수집, 보고서 채점, 인라인 DB 업서트, 훅 설치/제거 테스트
+docs/demo.gif        실제 MCP 호출과 화면 녹화 데모
 ```
 
 ## 라이선스
