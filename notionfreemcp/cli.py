@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import antislop, cdp, journal, server
+from . import antislop, cdp, journal, server, skills
 
 _HOOK_START = "# >>> notionfreemcp journal hook >>>"
 _HOOK_END = "# <<< notionfreemcp journal hook <<<"
@@ -160,10 +160,14 @@ def _cmd_antislop(args: argparse.Namespace) -> int:
                     {
                         "before_total": res.before_score.total,
                         "after_total": res.after_score.total,
+                        "grade": res.after_score.grade,
+                        "skill_id": res.after_score.skill_id,
+                        "skill_version": res.after_score.skill_version,
                         "passed": res.after_score.passed,
                         "high_count": res.after_score.high_count,
                         "edits_applied": list(res.edits_applied),
                         "cleaned": res.cleaned,
+                        "preservation": res.preservation.to_dict(),
                         "violations": [v.__dict__ for v in res.after_score.violations],
                     },
                     ensure_ascii=False,
@@ -172,39 +176,80 @@ def _cmd_antislop(args: argparse.Namespace) -> int:
             )
         else:
             sys.stdout.write(res.cleaned)
-        return 0 if res.after_score.passed else 1
+        return 0 if res.after_score.passed and res.preservation.passed else 1
 
     score = antislop.score_text(text, min_score=args.min_score)
     if args.json:
-        print(
-            json.dumps(
-                {
-                    "directness": score.directness,
-                    "rhythm": score.rhythm,
-                    "trust": score.trust,
-                    "authenticity": score.authenticity,
-                    "density": score.density,
-                    "total": score.total,
-                    "min_score": score.min_score,
-                    "high_count": score.high_count,
-                    "passed": score.passed,
-                    "metrics": score.metrics.__dict__,
-                    "violations": [v.__dict__ for v in score.violations],
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        print(json.dumps(score.to_dict(), ensure_ascii=False, indent=2))
     else:
         status = "PASS" if score.passed else "FAIL"
         print(
-            f"{status} {score.total}/50 (min={score.min_score}, high={score.high_count}) "
+            f"{status} {score.total}/50 (grade={score.grade}, skill={score.skill_version}, "
+            f"min={score.min_score}, high={score.high_count}) "
             f"[directness={score.directness} rhythm={score.rhythm} trust={score.trust} "
             f"authenticity={score.authenticity} density={score.density}]"
         )
         for v in score.violations[:20]:
             print(f"  L{v.line} [{v.severity}] {v.rule}: {v.match!r} -> {v.message}")
     return 0 if score.passed else 1
+
+
+def _cmd_skill(args: argparse.Namespace) -> int:
+    if args.skill_action == "show":
+        sys.stdout.write(skills.load_antislop_skill())
+        return 0
+
+    if args.skill_action == "info":
+        rules = antislop.list_rules()
+        by_tier: dict[str, int] = {}
+        by_lang: dict[str, int] = {}
+        for r in rules:
+            by_tier[r["tier"]] = by_tier.get(r["tier"], 0) + 1
+            by_lang[r["lang"]] = by_lang.get(r["lang"], 0) + 1
+        meta = {
+            **skills.antislop_skill_metadata(),
+            "rule_count": len(rules),
+            "rules_by_tier": by_tier,
+            "rules_by_lang": by_lang,
+        }
+        if args.json:
+            print(json.dumps(meta, ensure_ascii=False, indent=2))
+        else:
+            print(f"{meta['id']} v{meta['version']} (sha256={meta['sha256'][:12]}, rules={meta['rule_count']})")
+            print(f"  uri={meta['uri']} tiers={by_tier} langs={by_lang}")
+        return 0
+
+    if args.skill_action == "rules":
+        rules = antislop.list_rules(lang=args.lang)
+        if args.json:
+            print(json.dumps({**skills.antislop_skill_metadata(), "rules": rules}, ensure_ascii=False, indent=2))
+        else:
+            for r in rules:
+                fix = "auto" if r["auto_fixable"] else "manual"
+                print(
+                    f"[{r['tier']}/{r['severity']}] {r['id']} ({r['lang']}, {r['dimension']}, {fix}) - {r['message']}"
+                )
+        return 0
+
+    if args.skill_action == "export":
+        try:
+            target = skills.export_antislop_skill(Path(args.out), overwrite=args.force)
+        except (FileExistsError, OSError) as e:
+            print(f"[notionfreemcp] skill export failed: {e}", file=sys.stderr)
+            return 1
+        print(
+            json.dumps(
+                {
+                    "exported": str(target),
+                    "skill_id": skills.SKILL_ID,
+                    "version": skills.SKILL_VERSION,
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    return 1
 
 
 def _cmd_journal(args: argparse.Namespace) -> int:
@@ -235,6 +280,14 @@ def _cmd_journal(args: argparse.Namespace) -> int:
         raw_stdin = sys.stdin.read() if not sys.stdin.isatty() else ""
         pushed_refs = _parse_pre_push_stdin(raw_stdin)
 
+    report_markdown: str | None = None
+    if args.report_file:
+        try:
+            report_markdown = Path(args.report_file).read_text(encoding="utf-8")
+        except OSError as e:
+            print(f"[notionfreemcp] failed to read --report-file: {e}", file=sys.stderr)
+            return 0 if args.fail_open else 1
+
     jcfg = journal.JournalConfig(
         target_id=target or "dry-run",
         date=args.date,
@@ -247,6 +300,9 @@ def _cmd_journal(args: argparse.Namespace) -> int:
         min_antislop_score=min_score,
         as_subpage=as_subpage,
         test_summary=args.test_summary,
+        extra_notes=args.notes,
+        report_markdown=report_markdown,
+        include_antislop_audit=not args.no_antislop_audit,
     )
 
     try:
@@ -285,10 +341,12 @@ def _cmd_journal(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
-        score = (result.get("antislop_score") or {}).get("total")
+        score_obj = result.get("antislop_score") or {}
+        score = score_obj.get("total")
+        grade = score_obj.get("grade") or "?"
         print(
             f"[notionfreemcp] journal {result.get('action')}: {result.get('title')} "
-            f"(commits={result.get('commit_count')}, antislop={score}/50) {result.get('url') or ''}".strip()
+            f"(commits={result.get('commit_count')}, antislop={score}/50 ({grade})) {result.get('url') or ''}".strip()
         )
     return 0
 
@@ -440,6 +498,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_slop.add_argument("--clean", action="store_true")
     p_slop.add_argument("--json", action="store_true")
 
+    p_skill = sub.add_parser("skill", help="Inspect or export the embedded anti-AI-slop skill.")
+    p_skill_sub = p_skill.add_subparsers(dest="skill_action", required=True)
+    p_skill_sub.add_parser("show", help="Print bundled SKILL.md to stdout.")
+    p_si = p_skill_sub.add_parser("info", help="Print embedded skill metadata and rule counts.")
+    p_si.add_argument("--json", action="store_true")
+    p_sr = p_skill_sub.add_parser("rules", help="List embedded anti-AI-slop rules.")
+    p_sr.add_argument("--lang", choices=["all", "ko", "en"], default="all")
+    p_sr.add_argument("--json", action="store_true")
+    p_se = p_skill_sub.add_parser("export", help="Write bundled SKILL.md to a target directory.")
+    p_se.add_argument("--out", required=True)
+    p_se.add_argument("--force", action="store_true")
+
     p_jrn = sub.add_parser("journal", help="Generate and upsert today's anti-AI-slop Git work report to Notion.")
     p_jrn.add_argument("--repo", default=".")
     p_jrn.add_argument("--target", default=None)
@@ -451,6 +521,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_jrn.add_argument("--project", default=None)
     p_jrn.add_argument("--title-template", default=None)
     p_jrn.add_argument("--test-summary", default=None)
+    p_jrn.add_argument("--notes", default=None)
+    p_jrn.add_argument("--report-file", default=None)
+    p_jrn.add_argument("--no-antislop-audit", action="store_true")
     p_jrn.add_argument("--min-score", type=int, default=None)
     p_jrn.add_argument("--as-subpage", action="store_true")
     p_jrn.add_argument("--from-pre-push", action="store_true")
@@ -498,6 +571,8 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(_cmd_doctor(args))
     if args.command == "antislop":
         raise SystemExit(_cmd_antislop(args))
+    if args.command == "skill":
+        raise SystemExit(_cmd_skill(args))
     if args.command == "journal":
         raise SystemExit(_cmd_journal(args))
     if args.command == "hook":

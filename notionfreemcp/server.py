@@ -33,6 +33,13 @@ from .md import (
     table_to_markdown,
 )
 from .search import rerank_hits
+from .skills import (
+    RULES_RESOURCE_URI,
+    SKILL_RESOURCE_URI,
+    antislop_skill_metadata,
+    build_report_prompt,
+    load_antislop_skill,
+)
 
 
 class Transport(Protocol):
@@ -44,7 +51,9 @@ mcp = MCPServer(
     instructions=(
         "Notion via the user's logged-in Chrome session. Start with notion_workspaces, then "
         "notion_search (titles and body text) and notion_read_page to drill into child pages "
-        "and databases by id. Ids and full Notion URLs are both accepted."
+        "and databases by id. Ids and full Notion URLs are both accepted. "
+        "For reports, load the embedded anti-AI-slop skill via skill://notionfreemcp/anti-ai-slop, "
+        "notion_antislop_skill, or the notion_antislop_report prompt before calling notion_write_journal."
     ),
 )
 
@@ -590,18 +599,42 @@ def _block_ops(
     return ops
 
 
+def _prepare_markdown_with_antislop(
+    markdown: str,
+    mode: Literal["off", "clean", "enforce"],
+    min_score: int,
+) -> tuple[str, dict[str, Any] | None]:
+    if mode == "off":
+        return markdown, None
+    if mode == "clean":
+        res = antislop.clean_slop(markdown, min_score=min_score)
+        return res.cleaned, {
+            "antislop_score": res.after_score.to_dict(),
+            "preservation": res.preservation.to_dict(),
+        }
+    try:
+        cleaned, score = antislop.enforce_antislop(markdown, min_score=min_score)
+    except antislop.SlopGateError as e:
+        raise ToolError(str(e)) from e
+    return cleaned, {"antislop_score": score.to_dict()}
+
+
 @mcp.tool(annotations=WRITE)
 def notion_create_page(
     parent_id: str,
     title: str,
     markdown: str = "",
     properties: dict[str, Any] | None = None,
+    antislop_mode: Literal["off", "clean", "enforce"] = "off",
+    min_antislop_score: int = 40,
 ) -> str:
     """Create a sub-page under a page, or a row when parent_id is a database.
 
     For rows, `properties` maps property names to plain values: strings, numbers,
     booleans for checkboxes, lists for multi_select/person/relation, ISO dates for date.
+    Set `antislop_mode` to "clean" or "enforce" to apply the embedded anti-AI-slop skill.
     """
+    markdown, slop_meta = _prepare_markdown_with_antislop(markdown, antislop_mode, min_antislop_score)
     pid = normalize_id(parent_id)
     parent = n().get("block", [pid]).get(pid)
     new = str(uuid.uuid4())
@@ -642,7 +675,10 @@ def notion_create_page(
         ops = [op(sid, "block", new, [], "set", rec), op(sid, "block", pid, ["content"], "listAfter", {"id": new})]
     ops += _block_ops(sid, new, "block", markdown_to_tree(markdown))
     n().save(sid, ops)
-    return out({"id": new, "url": f"https://app.notion.com/p/{new.replace('-', '')}"})
+    payload: dict[str, Any] = {"id": new, "url": f"https://app.notion.com/p/{new.replace('-', '')}"}
+    if slop_meta is not None:
+        payload.update(slop_meta)
+    return out(payload)
 
 
 @mcp.tool(annotations=WRITE)
@@ -658,12 +694,20 @@ def notion_append(page_id: str, markdown: str) -> str:
 
 
 @mcp.tool(annotations=EDIT)
-def notion_sync_page(page_id: str, markdown: str, preserve_subpages: bool = True) -> str:
+def notion_sync_page(
+    page_id: str,
+    markdown: str,
+    preserve_subpages: bool = True,
+    antislop_mode: Literal["off", "clean", "enforce"] = "off",
+    min_antislop_score: int = 40,
+) -> str:
     """Synchronize a page body to match Markdown using minimal block-tree LCS diff.
 
     Preserves unchanged block IDs (and inline comments). By default leaves child
-    pages and embedded databases untouched.
+    pages and embedded databases untouched. Set `antislop_mode` to "clean" or
+    "enforce" to apply the embedded anti-AI-slop skill.
     """
+    markdown, slop_meta = _prepare_markdown_with_antislop(markdown, antislop_mode, min_antislop_score)
     pid = normalize_id(page_id)
     page = n().one("block", pid)
     sid = page["space_id"]
@@ -680,16 +724,17 @@ def notion_sync_page(page_id: str, markdown: str, preserve_subpages: bool = True
     )
     if plan.ops:
         n().save(sid, plan.ops)
-    return out(
-        {
-            "page_id": pid,
-            "kept": plan.stats.kept,
-            "updated": plan.stats.updated,
-            "inserted": plan.stats.inserted,
-            "deleted": plan.stats.deleted,
-            "ops": len(plan.ops),
-        }
-    )
+    payload: dict[str, Any] = {
+        "page_id": pid,
+        "kept": plan.stats.kept,
+        "updated": plan.stats.updated,
+        "inserted": plan.stats.inserted,
+        "deleted": plan.stats.deleted,
+        "ops": len(plan.ops),
+    }
+    if slop_meta is not None:
+        payload.update(slop_meta)
+    return out(payload)
 
 
 def _schema_key(col: dict[str, Any], name: str) -> tuple[str, dict[str, Any]]:
@@ -809,6 +854,44 @@ def notion_tag(
 # ---------- anti-AI-slop & journal ----------
 
 
+@mcp.resource(
+    SKILL_RESOURCE_URI,
+    name="anti-ai-slop-skill",
+    description="Embedded bilingual anti-AI-slop skill (SKILL.md) for Notion reports.",
+    mime_type="text/markdown",
+)
+def anti_ai_slop_skill_resource() -> str:
+    return load_antislop_skill()
+
+
+@mcp.resource(
+    RULES_RESOURCE_URI,
+    name="anti-ai-slop-rules",
+    description="Structured rule catalog and metadata for the embedded anti-AI-slop skill.",
+    mime_type="application/json",
+)
+def anti_ai_slop_rules_resource() -> str:
+    return out({**antislop_skill_metadata(), "rules": antislop.list_rules()})
+
+
+@mcp.prompt(
+    name="notion_antislop_report",
+    description="Draft a Notion report following the embedded bilingual anti-AI-slop skill.",
+)
+def notion_antislop_report(topic: str = "", lang: str = "ko", min_score: int = 40) -> str:
+    return build_report_prompt(topic=topic, lang="en" if lang == "en" else "ko", min_score=min_score)
+
+
+@mcp.tool(annotations=READ)
+def notion_antislop_skill(format: Literal["markdown", "json", "rules"] = "markdown") -> str:
+    """Return the embedded anti-AI-slop skill instructions, metadata, or structured rule catalog."""
+    if format == "json":
+        return out({**antislop_skill_metadata(), "skill_markdown": load_antislop_skill()})
+    if format == "rules":
+        return out({**antislop_skill_metadata(), "rules": antislop.list_rules()})
+    return load_antislop_skill()
+
+
 @mcp.tool(annotations=READ)
 def notion_check_antislop(text: str, min_score: int = 35, clean: bool = False) -> str:
     """Score Korean/English prose against anti-AI-slop rules (0-50) and optionally clean it."""
@@ -818,29 +901,19 @@ def notion_check_antislop(text: str, min_score: int = 35, clean: bool = False) -
             {
                 "before_total": res.before_score.total,
                 "after_total": res.after_score.total,
+                "grade": res.after_score.grade,
+                "skill_id": res.after_score.skill_id,
+                "skill_version": res.after_score.skill_version,
                 "passed": res.after_score.passed,
                 "high_count": res.after_score.high_count,
                 "edits_applied": list(res.edits_applied),
                 "cleaned": res.cleaned,
+                "preservation": res.preservation.to_dict(),
                 "violations": [v.__dict__ for v in res.after_score.violations],
             }
         )
     score = antislop.score_text(text, min_score=min_score)
-    return out(
-        {
-            "directness": score.directness,
-            "rhythm": score.rhythm,
-            "trust": score.trust,
-            "authenticity": score.authenticity,
-            "density": score.density,
-            "total": score.total,
-            "min_score": score.min_score,
-            "high_count": score.high_count,
-            "passed": score.passed,
-            "metrics": score.metrics.__dict__,
-            "violations": [v.__dict__ for v in score.violations],
-        }
-    )
+    return out(score.to_dict())
 
 
 @mcp.tool(annotations=WRITE)
@@ -855,6 +928,9 @@ def notion_write_journal(
     test_summary: str | None = None,
     min_score: int = 40,
     dry_run: bool = False,
+    notes: str | None = None,
+    report_markdown: str | None = None,
+    include_antislop_audit: bool = True,
 ) -> str:
     """Generate and upsert a daily anti-AI-slop Git work report into a Notion page or database."""
     from .journal import JournalConfig, publish_journal
@@ -868,6 +944,9 @@ def notion_write_journal(
         author=author,
         min_antislop_score=min_score,
         test_summary=test_summary,
+        extra_notes=notes,
+        report_markdown=report_markdown,
+        include_antislop_audit=include_antislop_audit,
     )
     try:
         result = publish_journal(n(), Path(repo_path), cfg, dry_run=dry_run)

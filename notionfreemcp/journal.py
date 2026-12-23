@@ -103,6 +103,9 @@ class JournalConfig:
     min_antislop_score: int = 40
     as_subpage: bool = False
     test_summary: str | None = None
+    extra_notes: str | None = None
+    report_markdown: str | None = None
+    include_antislop_audit: bool = True
 
 
 @dataclass(frozen=True)
@@ -114,6 +117,7 @@ class JournalReport:
     commit_count: int
     evidence_url: str | None
     antislop_score: SlopScore
+    preservation: antislop.PreservationCheck
 
 
 def _run_git(repo_path: Path, args: list[str], *, check: bool = True) -> str:
@@ -359,6 +363,13 @@ def render_journal_report(activity: GitActivity, config: JournalConfig) -> Journ
     labels = _AREA_LABELS_KO if config.lang == "ko" else _AREA_LABELS_EN
     ordered_areas = ("core", "tests", "docs", "ci", "config", "other")
 
+    verified_test_summary: str | None = None
+    if config.test_summary and config.test_summary.strip():
+        verified_test_summary, _ = antislop.enforce_antislop(
+            config.test_summary.strip(),
+            min_score=config.min_antislop_score,
+        )
+
     area_paths: dict[str, list[str]] = {}
     for rec in activity.commits:
         for fc in rec.files:
@@ -384,8 +395,8 @@ def render_journal_report(activity: GitActivity, config: JournalConfig) -> Journ
         if subjects:
             summary_lines.append("주요 커밋은 " + ", ".join(subjects) + "이다.")
         summary_lines.append(
-            config.test_summary.strip()
-            if config.test_summary
+            verified_test_summary
+            if verified_test_summary
             else "자동 훅이 커밋과 푸시 시점의 Git 이력을 기준으로 기록했다."
         )
         summary_raw = "\n".join(line.replace("`", "") for line in summary_lines)
@@ -424,9 +435,11 @@ def render_journal_report(activity: GitActivity, config: JournalConfig) -> Journ
                     f"| {rec.time_hm} | `{rec.short_sha}` | {subj} | {len(rec.files)}개 (+{rec.added}/-{rec.deleted}) |"
                 )
             md_parts.append("")
+        if config.extra_notes and config.extra_notes.strip():
+            md_parts.extend(["## 작업 메모", "", config.extra_notes.strip(), ""])
         md_parts.extend(["## 검증 및 후속 확인", ""])
-        if config.test_summary:
-            md_parts.append(config.test_summary.strip())
+        if verified_test_summary:
+            md_parts.append(verified_test_summary)
         else:
             md_parts.append("푸시 훅은 Git 이력만 자동 수집한다. 테스트와 린트 결과는 별도로 실행한 기록으로 확인한다.")
         if evidence_url:
@@ -440,7 +453,7 @@ def render_journal_report(activity: GitActivity, config: JournalConfig) -> Journ
         if subjects:
             summary_lines.append("Top commits are " + ", ".join(subjects) + ".")
         summary_lines.append(
-            config.test_summary.strip() if config.test_summary else "Recorded from Git history at commit or push time."
+            verified_test_summary if verified_test_summary else "Recorded from Git history at commit or push time."
         )
         summary_raw = "\n".join(summary_lines)
 
@@ -477,25 +490,53 @@ def render_journal_report(activity: GitActivity, config: JournalConfig) -> Journ
                     f"| {rec.time_hm} | `{rec.short_sha}` | {subj} | {len(rec.files)} (+{rec.added}/-{rec.deleted}) |"
                 )
             md_parts.append("")
+        if config.extra_notes and config.extra_notes.strip():
+            md_parts.extend(["## Notes", "", config.extra_notes.strip(), ""])
         md_parts.extend(["## Verification and follow-up", ""])
-        if config.test_summary:
-            md_parts.append(config.test_summary.strip())
+        if verified_test_summary:
+            md_parts.append(verified_test_summary)
         else:
             md_parts.append("The push hook collects Git metadata only. Check test and lint output separately.")
         if evidence_url:
             md_parts.append(f"Inspect the diff at [{activity.repo_name} compare link]({evidence_url}).")
 
     summary_clean = antislop.clean_slop(summary_raw, min_score=config.min_antislop_score).cleaned.strip()
-    markdown_raw = "\n".join(md_parts).strip() + "\n"
-    markdown_clean, score = antislop.enforce_antislop(markdown_raw, min_score=config.min_antislop_score)
+    is_custom = bool(config.report_markdown and config.report_markdown.strip())
+    markdown_raw = (
+        config.report_markdown.strip() + "\n"
+        if is_custom and config.report_markdown
+        else "\n".join(md_parts).strip() + "\n"
+    )
+    clean_res = antislop.clean_slop(markdown_raw, min_score=config.min_antislop_score)
+    if not clean_res.after_score.passed or not clean_res.preservation.passed:
+        raise antislop.SlopGateError(clean_res.after_score, preservation=clean_res.preservation)
+
+    final_markdown = clean_res.cleaned
+    final_score = clean_res.after_score
+    if config.include_antislop_audit:
+        if config.lang == "ko":
+            audit_line = (
+                f"내장 anti-AI-slop 스킬({final_score.skill_version}) 검사 결과 "
+                f"{final_score.total}/50점(등급 {final_score.grade}, 고위험 위반 {final_score.high_count}건)으로 통과했다."
+            )
+        else:
+            audit_line = (
+                f"Embedded anti-AI-slop skill ({final_score.skill_version}) check passed at "
+                f"{final_score.total}/50 (grade {final_score.grade}, {final_score.high_count} high violations)."
+            )
+        sep = "\n\n" if is_custom else "\n"
+        candidate_md = final_markdown.rstrip("\n") + sep + audit_line + "\n"
+        final_markdown, final_score = antislop.enforce_antislop(candidate_md, min_score=config.min_antislop_score)
+
     return JournalReport(
         date=activity.date,
         title=title,
         summary=summary_clean,
-        markdown=markdown_clean,
+        markdown=final_markdown,
         commit_count=len(activity.commits),
         evidence_url=evidence_url,
-        antislop_score=score,
+        antislop_score=final_score,
+        preservation=clean_res.preservation,
     )
 
 
@@ -677,12 +718,16 @@ def publish_journal(
         "total": report.antislop_score.total,
         "min_score": report.antislop_score.min_score,
         "passed": report.antislop_score.passed,
+        "grade": report.antislop_score.grade,
+        "skill_id": report.antislop_score.skill_id,
+        "skill_version": report.antislop_score.skill_version,
         "high_count": report.antislop_score.high_count,
         "directness": report.antislop_score.directness,
         "rhythm": report.antislop_score.rhythm,
         "trust": report.antislop_score.trust,
         "authenticity": report.antislop_score.authenticity,
         "density": report.antislop_score.density,
+        "preservation": report.preservation.to_dict(),
     }
     if dry_run:
         return {

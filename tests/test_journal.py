@@ -323,3 +323,73 @@ def test_zero_commit_date_report_passes_antislop(sample_repo: Path):
     assert report.antislop_score.passed
     assert report.antislop_score.total >= 40
     assert report.evidence_url == activity.evidence_url
+
+
+@pytest.mark.parametrize("lang", ["ko", "en"])
+def test_embedded_audit_line_toggle(sample_repo: Path, lang: str):
+    activity = journal.collect_git_activity(sample_repo)
+    marker = "내장 anti-AI-slop 스킬(" if lang == "ko" else "Embedded anti-AI-slop skill ("
+    on_cfg = journal.JournalConfig(
+        target_id=WRAPPER_PAGE,
+        lang=lang,  # type: ignore[arg-type]
+        include_antislop_audit=True,
+    )
+    off_cfg = journal.JournalConfig(
+        target_id=WRAPPER_PAGE,
+        lang=lang,  # type: ignore[arg-type]
+        include_antislop_audit=False,
+    )
+    rep_on = journal.render_journal_report(activity, on_cfg)
+    rep_off = journal.render_journal_report(activity, off_cfg)
+    assert marker in rep_on.markdown
+    assert marker not in rep_off.markdown
+    assert rep_on.antislop_score.grade in {"A", "B"}
+    assert rep_on.preservation.passed
+
+
+def test_custom_report_markdown_and_notes_enforced(sample_repo: Path):
+    from notionfreemcp.antislop import SlopGateError
+
+    activity = journal.collect_git_activity(sample_repo)
+    good_cfg = journal.JournalConfig(
+        target_id=WRAPPER_PAGE,
+        lang="ko",
+        report_markdown="## 보고\n\n커밋 2건에서 파일 3개를 바꿨다. 테스트 8건이 통과했다.\n",
+    )
+    rep = journal.render_journal_report(activity, good_cfg)
+    assert "커밋 2건에서" in rep.markdown
+    assert "내장 anti-AI-slop 스킬(" in rep.markdown
+
+    bad_report_cfg = journal.JournalConfig(
+        target_id=WRAPPER_PAGE,
+        lang="ko",
+        report_markdown="획기적 혁신적 시너지 패러다임 도모했습니다.\n",
+    )
+    with pytest.raises(SlopGateError):
+        journal.render_journal_report(activity, bad_report_cfg)
+
+    bad_notes_cfg = journal.JournalConfig(
+        target_id=WRAPPER_PAGE,
+        lang="ko",
+        extra_notes="획기적 혁신적 시너지 패러다임 도모했습니다.",
+    )
+    with pytest.raises(SlopGateError):
+        journal.render_journal_report(activity, bad_notes_cfg)
+
+
+def test_cli_journal_notes_and_report_file(sample_repo: Path, capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["journal", "--repo", str(sample_repo), "--notes", "테스트 2건 확인했다.", "--dry-run", "--json"])
+    assert exc.value.code == 0
+    j1 = json.loads(capsys.readouterr().out)
+    assert "테스트 2건 확인했다." in j1["markdown"]
+    assert j1["antislop_score"]["grade"] in {"A", "B"}
+
+    report_file = sample_repo / "custom_report.md"
+    report_file.write_text("## 요약\n\n파일 2개를 고쳤고 테스트 5건이 통과했다.\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["journal", "--repo", str(sample_repo), "--report-file", str(report_file), "--dry-run", "--json"])
+    assert exc.value.code == 0
+    j2 = json.loads(capsys.readouterr().out)
+    assert "파일 2개를 고쳤고" in j2["markdown"]
+    assert "내장 anti-AI-slop 스킬(" in j2["markdown"]

@@ -425,5 +425,48 @@ def test_multiview_query_and_person_me(fake):
 def test_check_antislop_tool_and_search_rerank(fake):
     res = json.loads(server.notion_check_antislop("획기적인 시너지 — 정말 대단합니다!", clean=True))
     assert res["after_total"] >= res["before_total"]
+    assert "grade" in res and "preservation" in res
     hits = json.loads(server.notion_search("Home"))
     assert hits[0]["id"] == PAGE and "score" in hits[0]
+
+
+def test_create_and_sync_page_antislop_modes(fake):
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    default_res = json.loads(server.notion_create_page(PAGE, "default-mode", "plain line"))
+    assert "antislop_score" not in default_res
+
+    clean_res = json.loads(
+        server.notion_create_page(PAGE, "clean-mode", "alpha -- beta ★", antislop_mode="clean", min_antislop_score=40)
+    )
+    assert clean_res["antislop_score"]["passed"] is True
+    assert clean_res["preservation"]["passed"] is True
+    body = server.notion_read_page(clean_res["id"])
+    assert " -- " not in body and "★" not in body
+
+    with pytest.raises(ToolError, match="Anti-AI-slop gate failed"):
+        server.notion_create_page(
+            PAGE,
+            "enforce-fail",
+            "획기적 혁신적 시너지 패러다임 도모했습니다.",
+            antislop_mode="enforce",
+            min_antislop_score=40,
+        )
+
+    sync_res = json.loads(
+        server.notion_sync_page(
+            clean_res["id"],
+            "커밋 2건에서 파일 3개를 수정했다.",
+            antislop_mode="enforce",
+            min_antislop_score=40,
+        )
+    )
+    assert sync_res["antislop_score"]["grade"] == "A"
+
+    with pytest.raises(ToolError, match="Anti-AI-slop gate failed"):
+        server.notion_sync_page(
+            clean_res["id"],
+            "획기적 혁신적 시너지 패러다임 도모했습니다.",
+            antislop_mode="enforce",
+            min_antislop_score=40,
+        )
