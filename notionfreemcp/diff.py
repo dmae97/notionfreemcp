@@ -264,8 +264,13 @@ def _sync_level(
                     update_fields["type"] = ns.type
                 ops.append(_make_op(space_id, "block", ob.id, [], "update", update_fields))
                 if ob.properties != ns.properties:
-                    # Replace full properties map so removed keys (e.g. checked) do not linger.
-                    ops.append(_make_op(space_id, "block", ob.id, ["properties"], "set", ns.properties))
+                    # Emit per-key property ops because Notion rejects bulk `set` at path ["properties"].
+                    for prop_key, prop_val in ns.properties.items():
+                        if ob.properties.get(prop_key) != prop_val:
+                            ops.append(_make_op(space_id, "block", ob.id, ["properties", prop_key], "set", prop_val))
+                    for old_key in ob.properties:
+                        if old_key not in ns.properties:
+                            ops.append(_make_op(space_id, "block", ob.id, ["properties", old_key], "set", None))
                 new_fmt = _relevant_format(ns.type, ns.format)
                 old_fmt = _relevant_format(ob.type, ob.format)
                 if new_fmt != old_fmt and ns.format is not None:
