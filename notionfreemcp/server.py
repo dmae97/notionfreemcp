@@ -1,31 +1,38 @@
 """Notion workspace MCP over the user's own browser session (no token, no integration).
 
-Requests run inside a logged-in notion.so tab through Chrome DevTools Protocol,
-using the same /api/v3 calls the Notion web app makes.
+Requests run inside a logged-in app.notion.com or www.notion.so tab through Chrome
+DevTools Protocol, using the same /api/v3 calls the Notion web app makes.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
-from .cdp import NotionError, Tab, unwrap
+from . import antislop
+from .cdp import ChromeConfig, NotionError, Tab, unwrap
+from .diff import ExistingBlock, chunk_operations, plan_block_sync
 from .md import (
+    BlockSpec,
     block_to_markdown,
     decode_property,
     encode_property,
     inline,
-    markdown_to_specs,
+    markdown_to_tree,
     plain,
     rich_md,
+    table_to_markdown,
 )
+from .search import rerank_hits
 
 
 class Transport(Protocol):
@@ -47,6 +54,45 @@ EDIT = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_h
 
 UUID_RE = re.compile(r"[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}")
 TAG_COLORS = ["default", "gray", "brown", "orange", "yellow", "green", "blue", "purple", "pink", "red"]
+_READ_ONLY_PROP_TYPES = frozenset(
+    {"formula", "created_time", "created_by", "last_edited_time", "last_edited_by", "rollup"}
+)
+
+
+def _cache_ttl_from_env() -> float:
+    raw = os.environ.get("NOTION_CACHE_TTL", "15").strip()
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 15.0
+
+
+class RecordCache:
+    """Short-TTL cache for low-churn metadata (spaces, collections, views)."""
+
+    def __init__(self, ttl: float | None = None) -> None:
+        self.ttl = _cache_ttl_from_env() if ttl is None else max(0.0, ttl)
+        self._entries: dict[tuple[str, str], tuple[float, Any]] = {}
+
+    def get(self, namespace: str, key: str) -> Any | None:
+        if self.ttl <= 0:
+            return None
+        item = self._entries.get((namespace, key))
+        if not item:
+            return None
+        expires_at, value = item
+        if time.monotonic() >= expires_at:
+            self._entries.pop((namespace, key), None)
+            return None
+        return value
+
+    def set(self, namespace: str, key: str, value: Any) -> None:
+        if self.ttl <= 0:
+            return
+        self._entries[(namespace, key)] = (time.monotonic() + self.ttl, value)
+
+    def invalidate(self) -> None:
+        self._entries.clear()
 
 
 def normalize_id(ref: str | None) -> str:
@@ -62,9 +108,15 @@ def normalize_id(ref: str | None) -> str:
 class Notion:
     """Thin record layer over /api/v3: read records, write operation lists."""
 
-    def __init__(self, tab: Transport | None = None) -> None:
-        self.tab: Transport = tab or Tab()
+    def __init__(self, tab: Transport | None = None, *, config: ChromeConfig | None = None) -> None:
+        self.tab: Transport = tab or Tab(config)
         self._user: str | None = None
+        self.cache = RecordCache()
+
+    def close(self) -> None:
+        closer = getattr(self.tab, "close", None)
+        if callable(closer):
+            closer()
 
     def api(self, endpoint: str, body: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -83,16 +135,29 @@ class Notion:
 
     def get(self, table: str, ids: list[str], space_id: str | None = None) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
-        for i in range(0, len(ids), 100):
+        missing: list[str] = []
+        cacheable = table in {"collection", "collection_view"}
+        for x in ids:
+            if cacheable:
+                cached = self.cache.get(table, x)
+                if cached is not None:
+                    out[x] = cached
+                    continue
+            missing.append(x)
+
+        for i in range(0, len(missing), 100):
+            batch = missing[i : i + 100]
             reqs = [
                 {"pointer": {"table": table, "id": x, **({"spaceId": space_id} if space_id else {})}, "version": -1}
-                for x in ids[i : i + 100]
+                for x in batch
             ]
             rm = self.api("syncRecordValuesMain", {"requests": reqs}).get("recordMap", {})
-            for x in ids[i : i + 100]:
+            for x in batch:
                 rec = unwrap(rm.get(table, {}).get(x))
                 if rec:
                     out[x] = rec
+                    if cacheable:
+                        self.cache.set(table, x, rec)
         return out
 
     def one(self, table: str, rid: str) -> dict[str, Any]:
@@ -102,8 +167,15 @@ class Notion:
         return rec
 
     def save(self, space_id: str, ops: list[dict[str, Any]]) -> None:
-        tx = {"id": str(uuid.uuid4()), "spaceId": space_id, "debug": {"userAction": "notionfreemcp"}, "operations": ops}
-        self.api("saveTransactionsFanout", {"requestId": str(uuid.uuid4()), "transactions": [tx]})
+        for chunk in chunk_operations(ops, max_ops=120):
+            tx = {
+                "id": str(uuid.uuid4()),
+                "spaceId": space_id,
+                "debug": {"userAction": "notionfreemcp"},
+                "operations": chunk,
+            }
+            self.api("saveTransactionsFanout", {"requestId": str(uuid.uuid4()), "transactions": [tx]})
+        self.cache.invalidate()
 
     def meta(self, created: bool = True) -> dict[str, Any]:
         now = int(time.time() * 1000)
@@ -177,18 +249,54 @@ def render(block_id: str, depth: int, budget: list[int], indent: int = 0) -> lis
             lines.append("  " * indent + "... (truncated, raise max_blocks)")
             break
         budget[0] -= 1
+        if b.get("type") == "table":
+            row_ids = b.get("content") or []
+            row_map = n().get("block", row_ids) if row_ids else {}
+            row_blocks = [row_map[rid] for rid in row_ids if rid in row_map and row_map[rid].get("alive") is not False]
+            lines.append(table_to_markdown(b, row_blocks, indent))
+            continue
         lines.append(block_to_markdown(b, indent))
         if b.get("content") and depth > 1 and b["type"] not in ("page", "collection_view", "collection_view_page"):
             lines += render(cid, depth - 1, budget, indent + 1)
     return lines
 
 
+def _snapshot_children(parent_id: str, max_depth: int = 5) -> list[ExistingBlock]:
+    if max_depth <= 0:
+        return []
+    parent = n().get("block", [parent_id]).get(parent_id) or {}
+    ids = parent.get("content") or []
+    if not ids:
+        return []
+    kids = n().get("block", ids)
+    result: list[ExistingBlock] = []
+    for cid in ids:
+        b = kids.get(cid)
+        if not b or b.get("alive") is False:
+            continue
+        btype = b.get("type", "")
+        children: tuple[ExistingBlock, ...] = ()
+        if b.get("content") and btype not in ("page", "collection_view", "collection_view_page"):
+            children = tuple(_snapshot_children(cid, max_depth - 1))
+        result.append(
+            ExistingBlock(
+                id=cid,
+                type=btype,
+                properties=dict(b.get("properties") or {}),
+                format=dict(b["format"]) if isinstance(b.get("format"), dict) else None,
+                children=children,
+            )
+        )
+    return result
+
+
 # ---------- browse / find ----------
 
 
-@mcp.tool(annotations=READ)
-def notion_workspaces() -> str:
-    """List the workspaces (spaces) your logged-in account can see, with their ids."""
+def _get_spaces_list() -> list[dict[str, Any]]:
+    cached = n().cache.get("spaces", "all")
+    if cached is not None:
+        return cached
     data = n().api("getSpaces", {})
     spaces = {}
     for user_data in data.values():
@@ -196,7 +304,15 @@ def notion_workspaces() -> str:
             rec = unwrap(e)
             if rec:
                 spaces[sid] = {"id": sid, "name": rec.get("name"), "top_pages": len(rec.get("pages") or [])}
-    return out(list(spaces.values()))
+    result = list(spaces.values())
+    n().cache.set("spaces", "all", result)
+    return result
+
+
+@mcp.tool(annotations=READ)
+def notion_workspaces() -> str:
+    """List the workspaces (spaces) your logged-in account can see, with their ids."""
+    return out(_get_spaces_list())
 
 
 @mcp.tool(annotations=READ)
@@ -209,9 +325,9 @@ def notion_search(
     """Search page titles AND body text in a workspace, like Notion's Quick Find.
 
     Empty query lists recently edited pages. workspace_id defaults to every workspace.
-    Each hit shows the matching snippet and the page it lives in.
+    Non-empty relevance queries are deduplicated and reranked with BM25F + RRF.
     """
-    sids = [normalize_id(workspace_id)] if workspace_id else [s["id"] for s in json.loads(notion_workspaces())]
+    sids = [normalize_id(workspace_id)] if workspace_id else [s["id"] for s in _get_spaces_list()]
     filters = {
         "isDeletedOnly": False,
         "excludeTemplates": False,
@@ -254,6 +370,8 @@ def notion_search(
                     "in_page": x.get("pathText") or None,
                 }
             )
+    if sort == "relevance" and query:
+        hits = rerank_hits(query, hits)
     return out(hits[:limit]) if hits else f"No results for {query!r}."
 
 
@@ -285,7 +403,7 @@ def notion_read_page(page_id: str, depth: int = 3, max_blocks: int = 500) -> str
 
 @mcp.tool(annotations=READ)
 def notion_get_database(database_id: str) -> str:
-    """Database schema: property names, types, and select/multi_select/status options (tags)."""
+    """Database schema: property names, types, select/status options, and views."""
     blk, col = database_ids(database_id)
     schema = {}
     for key, p in col["schema"].items():
@@ -293,47 +411,130 @@ def notion_get_database(database_id: str) -> str:
         if p.get("options"):
             info["options"] = [o["value"] for o in p["options"]]
         schema[p["name"]] = info
+    view_ids = list(blk.get("view_ids") or [])
+    view_recs = n().get("collection_view", view_ids) if view_ids else {}
+    views = [
+        {
+            "id": vid,
+            "name": view_recs[vid].get("name") if vid in view_recs else None,
+            "type": view_recs[vid].get("type") if vid in view_recs else None,
+        }
+        for vid in view_ids
+    ]
     return out(
         {
             "database_id": blk["id"],
             "collection_id": col["id"],
             "title": title_of(col),
-            "views": blk.get("view_ids", []),
+            "views": views,
             "properties": schema,
         }
     )
 
 
+def _select_view_ids(blk: dict[str, Any], view: str | None) -> list[str]:
+    view_ids = list(blk.get("view_ids") or [])
+    if not view_ids:
+        raise ToolError("Database has no views to query.")
+    if view is None:
+        return [view_ids[0]]
+    if view == "all":
+        return view_ids
+    if view in view_ids:
+        return [view]
+    view_recs = n().get("collection_view", view_ids)
+    target_lower = view.strip().lower()
+    for vid in view_ids:
+        rec = view_recs.get(vid) or {}
+        if str(rec.get("name") or "").strip().lower() == target_lower:
+            return [vid]
+    raise ToolError(f"View {view!r} not found in database.")
+
+
+def _matches_condition(actual: Any, expected: Any) -> bool:
+    if isinstance(expected, dict):
+        for op_name, val in expected.items():
+            if op_name == "contains":
+                if isinstance(actual, list):
+                    if val not in actual:
+                        return False
+                elif actual is None or str(val).lower() not in str(actual).lower():
+                    return False
+            elif op_name == "in":
+                if not isinstance(val, (list, tuple, set)):
+                    return False
+                if isinstance(actual, list):
+                    if not any(item in val for item in actual):
+                        return False
+                elif actual not in val:
+                    return False
+            elif op_name == "neq":
+                if actual == val:
+                    return False
+            elif op_name == "is_empty":
+                empty = actual is None or actual == "" or actual == []
+                if bool(val) != empty:
+                    return False
+            elif op_name in {"gte", "lte", "gt", "lt"}:
+                if actual is None:
+                    return False
+                try:
+                    if op_name == "gte" and not (actual >= val):
+                        return False
+                    if op_name == "lte" and not (actual <= val):
+                        return False
+                    if op_name == "gt" and not (actual > val):
+                        return False
+                    if op_name == "lt" and not (actual < val):
+                        return False
+                except TypeError:
+                    return False
+            else:
+                raise ToolError(f"Unsupported where operator: {op_name!r}")
+        return True
+    if isinstance(actual, list):
+        return expected in actual
+    return actual == expected
+
+
 @mcp.tool(annotations=READ)
 def notion_query_database(
-    database_id: str, search: str = "", where: dict[str, Any] | None = None, limit: int = 100
+    database_id: str,
+    search: str = "",
+    where: dict[str, Any] | None = None,
+    limit: int = 100,
+    view: str | None = None,
+    sort_by: str | None = None,
+    descending: bool = True,
+    timezone: str = "UTC",
 ) -> str:
     """List database rows with flattened properties.
 
-    `search` matches row text; `where` filters client-side by property name, e.g.
-    {"Tags": "AI"} (contains for multi_select) or {"Status": "Done"} (equality).
+    `view` selects a view by id, name, or "all" (default: first view).
+    `where` supports exact scalars or operator dicts: contains, in, neq, gte, lte, gt, lt, is_empty.
     """
     blk, col = database_ids(database_id)
     sid = col["space_id"]
-    views = blk.get("view_ids") or []
-    if not views:
-        raise ToolError("Database has no views to query.")
-    body = {
-        "collectionView": {"id": views[0], "spaceId": sid},
-        "collectionViewBlock": {"id": blk["id"], "spaceId": sid},
-        "clientType": "notion_app",
-        "supportsResultPagination": False,
-        "userTimeZone": "UTC",
-        "isFullScreen": True,
-        "isMobile": False,
-    }
-    if search:
-        body["searchQuery"] = search
-    r = n().api("queryCollection?src=initial_load", body)
+    selected_views = _select_view_ids(blk, view)
     ids: list[str] = []
-    for red in (r.get("result", {}).get("reducerResults") or {}).values():
-        ids += [i for i in red.get("blockIds", []) if i not in ids]
-    rm = r.get("recordMap", {}).get("block", {})
+    rm: dict[str, Any] = {}
+    for vid in selected_views:
+        body: dict[str, Any] = {
+            "collectionView": {"id": vid, "spaceId": sid},
+            "collectionViewBlock": {"id": blk["id"], "spaceId": sid},
+            "clientType": "notion_app",
+            "supportsResultPagination": False,
+            "userTimeZone": timezone,
+            "isFullScreen": True,
+            "isMobile": False,
+        }
+        if search:
+            body["searchQuery"] = search
+        r = n().api("queryCollection?src=initial_load", body)
+        for red in (r.get("result", {}).get("reducerResults") or {}).values():
+            ids += [i for i in red.get("blockIds", []) if i not in ids]
+        rm.update(r.get("recordMap", {}).get("block", {}))
+
     missing = [i for i in ids if i not in rm]
     fetched = n().get("block", missing) if missing else {}
     rows = []
@@ -344,28 +545,33 @@ def notion_query_database(
         props = row_properties(b, col)
         if search and search.lower() not in json.dumps(props, ensure_ascii=False).lower():
             continue
-        if where and not all(
-            (v in props.get(k) if isinstance(props.get(k), list) else props.get(k) == v) for k, v in where.items()
-        ):
+        if where and not all(_matches_condition(props.get(k), v) for k, v in where.items()):
             continue
         rows.append({"id": i, **props})
-        if len(rows) >= limit:
-            break
-    return out(rows)
+
+    if sort_by:
+        present = [row for row in rows if row.get(sort_by) is not None]
+        absent = [row for row in rows if row.get(sort_by) is None]
+        present.sort(key=lambda row: str(row[sort_by]), reverse=descending)
+        rows = present + absent
+    return out(rows[:limit])
 
 
 # ---------- write ----------
 
 
 def _block_ops(
-    sid: str, parent: str, parent_table: str, specs: list[tuple[str, dict[str, Any]]]
+    sid: str,
+    parent: str,
+    parent_table: str,
+    specs: list[BlockSpec],
 ) -> list[dict[str, Any]]:
-    ops = []
+    ops: list[dict[str, Any]] = []
     meta = n().meta()
-    for kind, props in specs:
+    for spec in specs:
         bid = str(uuid.uuid4())
-        rec = {
-            "type": kind,
+        rec: dict[str, Any] = {
+            "type": spec.type,
             "id": bid,
             "version": 1,
             "alive": True,
@@ -374,9 +580,13 @@ def _block_ops(
             "space_id": sid,
             **meta,
         }
-        if props:
-            rec["properties"] = props
+        if spec.properties:
+            rec["properties"] = spec.properties
+        if spec.format:
+            rec["format"] = dict(spec.format)
         ops += [op(sid, "block", bid, [], "set", rec), op(sid, "block", parent, ["content"], "listAfter", {"id": bid})]
+        if spec.children:
+            ops += _block_ops(sid, bid, "block", list(spec.children))
     return ops
 
 
@@ -390,7 +600,7 @@ def notion_create_page(
     """Create a sub-page under a page, or a row when parent_id is a database.
 
     For rows, `properties` maps property names to plain values: strings, numbers,
-    booleans for checkboxes, lists for multi_select tags. New tag names are added to the schema.
+    booleans for checkboxes, lists for multi_select/person/relation, ISO dates for date.
     """
     pid = normalize_id(parent_id)
     parent = n().get("block", [pid]).get(pid)
@@ -430,21 +640,56 @@ def notion_create_page(
             "properties": {"title": [[title]]},
         }
         ops = [op(sid, "block", new, [], "set", rec), op(sid, "block", pid, ["content"], "listAfter", {"id": new})]
-    ops += _block_ops(sid, new, "block", markdown_to_specs(markdown))
+    ops += _block_ops(sid, new, "block", markdown_to_tree(markdown))
     n().save(sid, ops)
-    return out({"id": new, "url": f"https://www.notion.so/{new.replace('-', '')}"})
+    return out({"id": new, "url": f"https://app.notion.com/p/{new.replace('-', '')}"})
 
 
 @mcp.tool(annotations=WRITE)
 def notion_append(page_id: str, markdown: str) -> str:
-    """Append Markdown (headings, lists, to-dos, quotes, code, ---) to the end of a page."""
+    """Append Markdown (headings, nested lists, to-dos, quotes, callouts, tables, code, ---)."""
     pid = normalize_id(page_id)
     page = n().one("block", pid)
-    specs = markdown_to_specs(markdown)
+    specs = markdown_to_tree(markdown)
     if not specs:
         raise ToolError("markdown produced no blocks")
     n().save(page["space_id"], _block_ops(page["space_id"], pid, "block", specs))
     return f"Appended {len(specs)} blocks to {pid}."
+
+
+@mcp.tool(annotations=EDIT)
+def notion_sync_page(page_id: str, markdown: str, preserve_subpages: bool = True) -> str:
+    """Synchronize a page body to match Markdown using minimal block-tree LCS diff.
+
+    Preserves unchanged block IDs (and inline comments). By default leaves child
+    pages and embedded databases untouched.
+    """
+    pid = normalize_id(page_id)
+    page = n().one("block", pid)
+    sid = page["space_id"]
+    existing = _snapshot_children(pid)
+    target = markdown_to_tree(markdown)
+    plan = plan_block_sync(
+        sid,
+        pid,
+        existing,
+        target,
+        n().meta(created=True),
+        n().meta(created=False),
+        preserve_subpages=preserve_subpages,
+    )
+    if plan.ops:
+        n().save(sid, plan.ops)
+    return out(
+        {
+            "page_id": pid,
+            "kept": plan.stats.kept,
+            "updated": plan.stats.updated,
+            "inserted": plan.stats.inserted,
+            "deleted": plan.stats.deleted,
+            "ops": len(plan.ops),
+        }
+    )
 
 
 def _schema_key(col: dict[str, Any], name: str) -> tuple[str, dict[str, Any]]:
@@ -454,11 +699,24 @@ def _schema_key(col: dict[str, Any], name: str) -> tuple[str, dict[str, Any]]:
     raise ToolError(f"No property {name!r}. Available: {[p['name'] for p in col['schema'].values()]}")
 
 
+def _resolve_person_value(value: Any) -> Any:
+    if value == "me":
+        return n().user_id
+    if isinstance(value, list):
+        return [n().user_id if v == "me" else v for v in value]
+    return value
+
+
 def _property_ops(col: dict[str, Any], row_id: str, values: dict[str, Any]) -> list[dict[str, Any]]:
     sid, ops = col["space_id"], []
     for name, value in values.items():
         key, p = _schema_key(col, name)
-        if p["type"] in ("select", "multi_select", "status"):
+        ptype = p["type"]
+        if ptype in _READ_ONLY_PROP_TYPES:
+            raise ToolError(f"Property {name!r} is read-only ({ptype}).")
+        if ptype == "person":
+            value = _resolve_person_value(value)
+        if ptype in ("select", "multi_select", "status"):
             known = {o["value"] for o in p.get("options") or []}
             for tag in value if isinstance(value, list) else [value]:
                 if tag is not None and str(tag) not in known:
@@ -478,7 +736,10 @@ def _property_ops(col: dict[str, Any], row_id: str, values: dict[str, Any]) -> l
                             {"primitiveOp": {"command": "keyedObjectListAfter", "args": {"value": opt}}},
                         )
                     )
-        enc = encode_property(p["type"], value)
+        try:
+            enc = encode_property(ptype, value, space_id=sid)
+        except ValueError as e:
+            raise ToolError(f"Invalid value for {name!r} ({ptype}): {e}") from e
         ops.append(
             op(
                 sid,
@@ -543,6 +804,76 @@ def notion_tag(
     else:
         raise ToolError(f"{property!r} is {p['type']}, not multi_select/select/status.")
     return notion_update_page(pid, properties={p["name"]: value})
+
+
+# ---------- anti-AI-slop & journal ----------
+
+
+@mcp.tool(annotations=READ)
+def notion_check_antislop(text: str, min_score: int = 35, clean: bool = False) -> str:
+    """Score Korean/English prose against anti-AI-slop rules (0-50) and optionally clean it."""
+    if clean:
+        res = antislop.clean_slop(text, min_score=min_score)
+        return out(
+            {
+                "before_total": res.before_score.total,
+                "after_total": res.after_score.total,
+                "passed": res.after_score.passed,
+                "high_count": res.after_score.high_count,
+                "edits_applied": list(res.edits_applied),
+                "cleaned": res.cleaned,
+                "violations": [v.__dict__ for v in res.after_score.violations],
+            }
+        )
+    score = antislop.score_text(text, min_score=min_score)
+    return out(
+        {
+            "directness": score.directness,
+            "rhythm": score.rhythm,
+            "trust": score.trust,
+            "authenticity": score.authenticity,
+            "density": score.density,
+            "total": score.total,
+            "min_score": score.min_score,
+            "high_count": score.high_count,
+            "passed": score.passed,
+            "metrics": score.metrics.__dict__,
+            "violations": [v.__dict__ for v in score.violations],
+        }
+    )
+
+
+@mcp.tool(annotations=WRITE)
+def notion_write_journal(
+    target_id: str,
+    repo_path: str = ".",
+    date: str | None = None,
+    lang: Literal["ko", "en"] = "ko",
+    source: str | None = None,
+    role: str | None = None,
+    author: str | None = None,
+    test_summary: str | None = None,
+    min_score: int = 40,
+    dry_run: bool = False,
+) -> str:
+    """Generate and upsert a daily anti-AI-slop Git work report into a Notion page or database."""
+    from .journal import JournalConfig, publish_journal
+
+    cfg = JournalConfig(
+        target_id=target_id,
+        date=date,
+        lang=lang,
+        source=source,
+        role=role,
+        author=author,
+        min_antislop_score=min_score,
+        test_summary=test_summary,
+    )
+    try:
+        result = publish_journal(n(), Path(repo_path), cfg, dry_run=dry_run)
+    except Exception as e:
+        raise ToolError(str(e)) from e
+    return out(result)
 
 
 # ---------- comments ----------

@@ -11,7 +11,9 @@ from notionfreemcp.md import (
     encode_property,
     inline,
     markdown_to_specs,
+    markdown_to_tree,
     rich_md,
+    table_to_markdown,
 )
 
 SID = "11111111-1111-4111-8111-111111111111"
@@ -160,11 +162,13 @@ class FakeTab:
                 "id": DBB,
                 "type": "collection_view",
                 "collection_id": COL,
-                "view_ids": ["v1"],
+                "view_ids": ["v1", "v2"],
                 "parent_id": PAGE,
                 "parent_table": "block",
                 **meta,
             },
+            ("collection_view", "v1"): {"id": "v1", "name": "Default", "type": "table", **meta},
+            ("collection_view", "v2"): {"id": "v2", "name": "Auto", "type": "table", **meta},
             ("collection", COL): {
                 "id": COL,
                 "parent_id": DBB,
@@ -173,6 +177,10 @@ class FakeTab:
                 "schema": {
                     "title": {"name": "Name", "type": "title"},
                     "tg01": {"name": "Tags", "type": "multi_select", "options": [{"id": "o1", "value": "old"}]},
+                    "dt01": {"name": "Date", "type": "date"},
+                    "ur01": {"name": "URL", "type": "url"},
+                    "ps01": {"name": "Owner", "type": "person"},
+                    "nm01": {"name": "Commits", "type": "number"},
                 },
             },
             ("block", ROW): {
@@ -191,6 +199,21 @@ class FakeTab:
     def api(self, endpoint, body):
         if endpoint == "loadUserContent":
             return {"recordMap": {"notion_user": {UID: {}}}}
+        if endpoint == "getSpaces":
+            return {
+                "u1": {
+                    "space": {
+                        SID: {"value": {"value": {"id": SID, "name": "Test WS", "pages": [PAGE]}, "role": "editor"}}
+                    }
+                }
+            }
+        if endpoint == "search":
+            return {
+                "results": [
+                    {"id": PAGE, "highlight": {"title": "Home", "text": "snippet"}, "pathText": "Root"},
+                ],
+                "recordMap": {"block": {PAGE: {"value": {"value": self.db[("block", PAGE)], "role": "editor"}}}},
+            }
         if endpoint == "syncRecordValuesMain":
             rm = {}
             for r in body["requests"]:
@@ -201,6 +224,17 @@ class FakeTab:
                 }
             return {"recordMap": rm}
         if endpoint.startswith("queryCollection"):
+            vid = body["collectionView"]["id"]
+            if vid == "v2":
+                extra = [
+                    rid
+                    for (tbl, rid), rec in self.db.items()
+                    if tbl == "block" and rec.get("parent_id") == COL and rec.get("alive") is not False and rid != ROW
+                ]
+                return {
+                    "result": {"reducerResults": {"collection_group_results": {"blockIds": extra}}},
+                    "recordMap": {},
+                }
             return {"result": {"reducerResults": {"collection_group_results": {"blockIds": [ROW]}}}, "recordMap": {}}
         if endpoint == "saveTransactionsFanout":
             for o in body["transactions"][0]["operations"]:
@@ -227,7 +261,17 @@ class FakeTab:
         if cmd == "set":
             node[last] = args
         elif cmd == "listAfter":
-            node.setdefault(last, []).append(args["id"])
+            lst = node.setdefault(last, [])
+            if "after" in args and args["after"] in lst:
+                lst.insert(lst.index(args["after"]) + 1, args["id"])
+            else:
+                lst.append(args["id"])
+        elif cmd == "listBefore":
+            lst = node.setdefault(last, [])
+            if "before" in args and args["before"] in lst:
+                lst.insert(lst.index(args["before"]), args["id"])
+            else:
+                lst.insert(0, args["id"])
         elif cmd == "listRemove":
             node[last].remove(args["id"])
         elif cmd == "keyedObjectListAfter":
@@ -284,3 +328,102 @@ def test_comment_and_reply(fake):
 def test_properties_on_plain_page_rejected(fake):
     with pytest.raises(ToolError, match="database rows"):
         server.notion_update_page(PAGE, properties={"Tags": ["a"]})
+
+
+def test_markdown_tree_nested_lists_callout_equation():
+    md = "- parent\n  - child\n    - [x] grandchild\n> [!WARNING] watch out\n$$\nx^2 + 1\n$$"
+    tree = markdown_to_tree(md)
+    assert len(tree) == 3
+    parent = tree[0]
+    assert parent.type == "bulleted_list" and len(parent.children) == 1
+    child = parent.children[0]
+    assert child.type == "bulleted_list" and len(child.children) == 1
+    assert child.children[0].type == "to_do" and child.children[0].properties["checked"] == [["Yes"]]
+    callout = tree[1]
+    assert callout.type == "callout" and callout.format == {"page_icon": "!"}
+    assert tree[2].type == "equation" and tree[2].properties["title"] == [["x^2 + 1"]]
+
+
+def test_gfm_table_roundtrip():
+    md = "| Col A | Col B |\n| --- | :---: |\n| **1** | `a\\|b` |\n| 2 | x |"
+    tree = markdown_to_tree(md)
+    assert len(tree) == 1
+    tbl = tree[0]
+    assert tbl.type == "table"
+    assert tbl.format == {"table_block_column_order": ["col0", "col1"], "table_block_column_header": True}
+    assert len(tbl.children) == 3
+    table_block = {"type": "table", "format": tbl.format}
+    row_blocks = [{"type": "table_row", "properties": r.properties} for r in tbl.children]
+    rendered = table_to_markdown(table_block, row_blocks)
+    assert rendered == "| Col A | Col B |\n| --- | --- |\n| **1** | `a\\|b` |\n| 2 | x |"
+
+
+def test_extended_property_codecs():
+    enc_date = encode_property("date", "2026-12-23")
+    assert enc_date == [["‣", [["d", {"type": "date", "start_date": "2026-12-23"}]]]]
+    assert decode_property("date", enc_date) == "2026-12-23"
+
+    enc_range = encode_property("date", "2026-12-01 -> 2026-12-23")
+    assert decode_property("date", enc_range) == "2026-12-01 -> 2026-12-23"
+
+    enc_dt = encode_property("date", "2026-12-23T09:30")
+    assert enc_dt == [["‣", [["d", {"type": "datetime", "start_date": "2026-12-23", "start_time": "09:30"}]]]]
+    assert decode_property("date", enc_dt) == "2026-12-23T09:30"
+
+    enc_url = encode_property("url", "https://example.com/a")
+    assert enc_url == [["https://example.com/a", [["a", "https://example.com/a"]]]]
+    assert decode_property("url", enc_url) == "https://example.com/a"
+
+    enc_person = encode_property("person", [UID, "u-2"])
+    assert decode_property("person", enc_person) == [UID, "u-2"]
+
+    enc_rel = encode_property("relation", PAGE, space_id=SID)
+    assert enc_rel == [["‣", [["p", PAGE, SID]]]]
+    assert decode_property("relation", enc_rel) == [PAGE]
+
+    assert encode_property("number", 3.5) == [["3.5"]]
+    with pytest.raises(ValueError, match="ISO date"):
+        encode_property("date", "2026-99-99")
+    with pytest.raises(ValueError, match="Boolean"):
+        encode_property("number", True)
+    with pytest.raises(ValueError, match="Non-finite"):
+        encode_property("number", float("nan"))
+
+
+def test_sync_page_and_table_rendering(fake):
+    pid = json.loads(
+        server.notion_create_page(PAGE, "sync-target", "# Title\n- a\n| K | V |\n| --- | --- |\n| x | 1 |")
+    )["id"]
+    res1 = json.loads(server.notion_sync_page(pid, "# Title\n- a\n| K | V |\n| --- | --- |\n| x | 1 |"))
+    assert res1["ops"] == 0 and res1["kept"] == 5
+    res2 = json.loads(server.notion_sync_page(pid, "# Title\n- a2\n| K | V |\n| --- | --- |\n| x | 2 |"))
+    assert res2["updated"] >= 1
+    body = server.notion_read_page(pid)
+    assert "| K | V |\n| --- | --- |\n| x | 2 |" in body
+    assert "- a2" in body
+
+
+def test_multiview_query_and_person_me(fake):
+    created = json.loads(
+        server.notion_create_page(
+            DBB,
+            "daily-row",
+            properties={"Date": "2026-12-23", "URL": "https://example.com/r", "Owner": "me", "Commits": 4},
+        )
+    )
+    info = json.loads(server.notion_get_database(DBB))
+    assert [v["name"] for v in info["views"]] == ["Default", "Auto"]
+    rows_auto = json.loads(server.notion_query_database(DBB, view="Auto"))
+    assert [r["id"] for r in rows_auto] == [created["id"]]
+    assert rows_auto[0]["Owner"] == [UID]
+    assert rows_auto[0]["Date"] == "2026-12-23"
+    assert rows_auto[0]["URL"] == "https://example.com/r"
+    rows_all = json.loads(server.notion_query_database(DBB, view="all", where={"Commits": {"gte": 2}}))
+    assert [r["id"] for r in rows_all] == [created["id"]]
+
+
+def test_check_antislop_tool_and_search_rerank(fake):
+    res = json.loads(server.notion_check_antislop("획기적인 시너지 — 정말 대단합니다!", clean=True))
+    assert res["after_total"] >= res["before_total"]
+    hits = json.loads(server.notion_search("Home"))
+    assert hits[0]["id"] == PAGE and "score" in hits[0]
