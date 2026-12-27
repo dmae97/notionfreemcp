@@ -138,3 +138,34 @@ def test_chunk_operations():
     chunks = chunk_operations(ops, max_ops=100)
     assert [len(c) for c in chunks] == [100, 100, 50]
     assert chunk_operations([]) == []
+
+
+def test_resync_is_noop_after_type_change_clears_a_property():
+    store = {PARENT: {"id": PARENT, "type": "page", "alive": True, "content": []}}
+    for markdown in ("- [x] a", "# d"):
+        plan = plan_block_sync(SID, PARENT, _snapshot(store, PARENT), markdown_to_tree(markdown), META, EDIT)
+        _apply_ops(store, plan.ops)
+    again = plan_block_sync(SID, PARENT, _snapshot(store, PARENT), markdown_to_tree("# d"), META, EDIT)
+    assert again.ops == []
+    assert again.stats.kept == 1
+
+
+def test_edited_line_keeps_its_block_id_when_a_line_is_inserted_above():
+    store = {PARENT: {"id": PARENT, "type": "page", "alive": True, "content": []}}
+    old = markdown_to_tree("- deploy the api server\n- rotate the backup tapes")
+    _apply_ops(store, plan_block_sync(SID, PARENT, [], old, META, EDIT).ops)
+    deploy_id, rotate_id = store[PARENT]["content"]
+    new = markdown_to_tree("- call the customer\n- deploy the web server\n- rotate the backup disks")
+    plan = plan_block_sync(SID, PARENT, _snapshot(store, PARENT), new, META, EDIT)
+    _apply_ops(store, plan.ops)
+    assert store[PARENT]["content"][1:] == [deploy_id, rotate_id]
+    assert (plan.stats.updated, plan.stats.inserted, plan.stats.deleted) == (2, 1, 0)
+
+
+def test_gap_alignment_pairs_as_many_blocks_as_possible():
+    store = {PARENT: {"id": PARENT, "type": "page", "alive": True, "content": []}}
+    old = markdown_to_tree("```python\na\n```\n- b\n- c")
+    _apply_ops(store, plan_block_sync(SID, PARENT, [], old, META, EDIT).ops)
+    new = markdown_to_tree("- x\n- y\n```python\nz\n```")
+    plan = plan_block_sync(SID, PARENT, _snapshot(store, PARENT), new, META, EDIT)
+    assert (plan.stats.updated, plan.stats.inserted, plan.stats.deleted) == (2, 1, 1)
