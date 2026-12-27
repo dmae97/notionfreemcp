@@ -75,7 +75,8 @@ def block_signature(kind: str, props: dict[str, Any] | None, fmt: dict[str, Any]
     """Deterministic digest over content-bearing block fields."""
     payload = {
         "type": kind,
-        "properties": props or {},
+        # Clearing a property writes None, which must hash the same as an absent property.
+        "properties": {k: v for k, v in (props or {}).items() if v is not None},
         "format": _relevant_format(kind, fmt),
     }
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -92,6 +93,49 @@ def _can_update_in_place(old_type: str, new_type: str) -> bool:
     if old_type == new_type:
         return True
     return old_type in _COMPATIBLE_TEXT_TYPES and new_type in _COMPATIBLE_TEXT_TYPES
+
+
+def _bigrams(props: dict[str, Any] | None) -> frozenset[str]:
+    text = json.dumps([v for v in (props or {}).values() if v is not None], ensure_ascii=False)
+    return frozenset(text[i : i + 2] for i in range(len(text) - 1))
+
+
+def _align_gap(old_gap: list[ExistingBlock], new_gap: list[BlockSpec]) -> list[tuple[int, int]]:
+    """Order-preserving pairs for in-place updates: most pairs first, then most similar text.
+
+    Pair count dominates, so similarity never costs an extra insert or delete. It decides
+    which old block (with its ID and comments) each edited line keeps.
+    """
+    m, n = len(old_gap), len(new_gap)
+    if m == 0 or n == 0:
+        return []
+    old_grams = [_bigrams(b.properties) for b in old_gap]
+    new_grams = [_bigrams(s.properties) for s in new_gap]
+    pair_weight = 1000 * min(m, n) + 1
+    below = [0] * (n + 1)
+    moves = [bytearray(n) for _ in range(m)]  # 0: skip old, 1: skip new, 2: pair
+    for i in range(m - 1, -1, -1):
+        row = [0] * (n + 1)
+        for j in range(n - 1, -1, -1):
+            score, move = (below[j], 0) if below[j] >= row[j + 1] else (row[j + 1], 1)
+            if _can_update_in_place(old_gap[i].type, new_gap[j].type):
+                a, b = old_grams[i], new_grams[j]
+                similarity = 2000 * len(a & b) // (len(a) + len(b))
+                with_pair = pair_weight + similarity + below[j + 1]
+                if with_pair >= score:
+                    score, move = with_pair, 2
+            row[j] = score
+            moves[i][j] = move
+        below = row
+    pairs: list[tuple[int, int]] = []
+    i = j = 0
+    while i < m and j < n:
+        move = moves[i][j]
+        if move == 2:
+            pairs.append((i, j))
+        i += move != 1
+        j += move != 0
+    return pairs
 
 
 def _lcs_pairs(old_sigs: list[str], new_sigs: list[str]) -> list[tuple[int, int]]:
@@ -234,18 +278,10 @@ def _sync_level(
         paired_new: set[int] = set()
         new_for_old_idx: dict[int, int] = {}
 
-        # Greedy pairwise alignment for in-place updates inside each gap.
-        new_scan = 0
-        for oi, ob in enumerate(old_gap):
-            for nj in range(new_scan, len(new_gap)):
-                if nj in paired_new:
-                    continue
-                if _can_update_in_place(ob.type, new_gap[nj].type):
-                    paired_old.add(oi)
-                    paired_new.add(nj)
-                    new_for_old_idx[nj] = oi
-                    new_scan = nj + 1
-                    break
+        for oi, nj in _align_gap(old_gap, new_gap):
+            paired_old.add(oi)
+            paired_new.add(nj)
+            new_for_old_idx[nj] = oi
 
         # Delete unpaired old blocks first (leaves surviving anchors intact).
         for oi, ob in enumerate(old_gap):
